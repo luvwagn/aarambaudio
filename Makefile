@@ -29,6 +29,9 @@ CFLAGS += -Iinclude -Isrc -I$(FAAD)/include -I$(FAAD)/libfaad $(FAAD_DEFS) $(if 
 
 include $(AAR_SDK)/mk/aar.mk
 
+# A change of flags here rebuilds everything.
+$(APP_OBJS): Makefile
+
 # FAAD2 is built as it is: its warnings are not ours to fix.
 $(OBJ)/third_party/%: AAR_APP_CFLAGS += -w -Wno-error
 
