@@ -1,0 +1,90 @@
+# aarambaudio CI: the app built with AAR's official SDK image (Arm GNU
+# Toolchain 15.3.rel2, PIC newlib 4.6), the PC tests, and the 68k client.
+# SPDX-License-Identifier: MIT
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The AAR commit the ZZ9000 firmware pins (zz9000-firmware master,
+  # sdk/AAR_REF): build against what the card runs.
+  AAR_REF: 85472976566d51eeba2f984d7abd758664d371d7
+
+jobs:
+  a32:
+    name: A32 app (AAR SDK image)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: AAR at the firmware's commit
+        run: |
+          git clone --filter=blob:none https://github.com/BlitterStudio/aar.git aar
+          git -C aar checkout --quiet "$AAR_REF"
+      - uses: docker/setup-buildx-action@v3
+      - name: SDK image (built from AAR's Dockerfile, cached per commit)
+        uses: docker/build-push-action@v6
+        with:
+          context: aar
+          file: aar/docker/Dockerfile
+          tags: aar-sdk:ci
+          load: true
+          cache-from: type=gha,scope=aar-sdk-${{ env.AAR_REF }}
+          cache-to: type=gha,mode=max,scope=aar-sdk-${{ env.AAR_REF }}
+      - name: Build (exact, and -ffast-math)
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src aar-sdk:ci sh -c '
+            set -e
+            arm-none-eabi-gcc --version | head -1
+            cat "$AAR_SYSROOT_A32/.aar-pic-newlib-version"
+            make
+            make FAST=1 BUILD=build/a32fast
+            cp build/a32fast/ambaudio.elf build/a32/ambaudio-fast.elf
+            sha256sum build/a32/*.elf'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ambaudio-a32
+          path: |
+            build/a32/ambaudio.elf
+            build/a32/ambaudio-fast.elf
+
+  host:
+    name: PC tests (host runner)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: AAR at the firmware's commit
+        run: |
+          git clone --filter=blob:none https://github.com/BlitterStudio/aar.git aar
+          git -C aar checkout --quiet "$AAR_REF"
+      - name: Tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q cmake libsdl2-dev ffmpeg faad
+      - name: make test
+        run: make test AAR_SDK="$PWD/aar"
+
+  client:
+    name: 68k test client
+    runs-on: ubuntu-latest
+    container: stefanreinauer/amiga-gcc:16.2-rc23
+    steps:
+      - name: git (for the AAR checkout)
+        run: command -v git || { apt-get update -q && apt-get install -y -q git; }
+      - uses: actions/checkout@v4
+      - name: AAR at the firmware's commit
+        run: |
+          git config --global --add safe.directory '*'
+          git clone --filter=blob:none https://github.com/BlitterStudio/aar.git aar
+          git -C aar checkout --quiet "$AAR_REF"
+      - name: Build AmbAudioTest
+        run: make client AAR_SDK="$PWD/aar"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AmbAudioTest
+          path: build/m68k/AmbAudioTest
