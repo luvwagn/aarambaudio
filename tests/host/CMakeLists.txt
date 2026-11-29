@@ -1,0 +1,33 @@
+# ambaudio under AAR's SDL host runner (a native PC build), for tests.
+# SPDX-License-Identifier: MIT
+cmake_minimum_required(VERSION 3.16)
+project(ambaudio_host C)
+
+set(AAR_SDK "" CACHE PATH "Checkout of BlitterStudio/aar")
+if(NOT AAR_SDK)
+  message(FATAL_ERROR "Set AAR_SDK")
+endif()
+add_subdirectory(${AAR_SDK}/host-runner aar-host EXCLUDE_FROM_ALL)
+# The runner's own sources warn under newer GCC at -O2/-O3: not ours to fix.
+target_compile_options(aar-host PRIVATE -Wno-error)
+
+set(TOP ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+file(GLOB FAAD_SRCS ${TOP}/third_party/faad2/libfaad/*.c)
+
+add_library(faad_amb STATIC ${FAAD_SRCS})
+target_include_directories(faad_amb PUBLIC ${TOP}/third_party/faad2/include
+                           PRIVATE ${TOP}/third_party/faad2/libfaad)
+target_compile_definitions(faad_amb PRIVATE HAVE_INTTYPES_H=1 HAVE_MEMCPY=1 HAVE_STRING_H=1
+  HAVE_STRINGS_H=1 HAVE_SYS_TYPES_H=1 HAVE_LRINTF=1 APPLY_DRC PACKAGE_VERSION="2.11.2")
+target_compile_options(faad_amb PRIVATE -w)
+target_link_libraries(faad_amb PUBLIC m)
+
+set(CORE ${TOP}/src/svc.c ${TOP}/src/aac.c ${TOP}/src/mp4.c ${TOP}/src/io.c)
+
+aar_host_executable(ambaudio SOURCES ${TOP}/src/main.c ${CORE})
+target_include_directories(ambaudio PRIVATE ${TOP}/include ${TOP}/src)
+target_link_libraries(ambaudio PRIVATE faad_amb)
+
+aar_host_executable(svc_test SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/svc_test.c ${CORE})
+target_include_directories(svc_test PRIVATE ${TOP}/include ${TOP}/src ${AAR_SDK}/host-runner/include)
+target_link_libraries(svc_test PRIVATE faad_amb)

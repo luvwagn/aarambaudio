@@ -1,0 +1,618 @@
+/*
+ * AmbAudioTest: the 68k side of ambaudio, for testing on a real ZZ9000.
+ *
+ *   AmbAudioTest APP=ambaudio.elf FILE=MUSIC:song.m4a [TO=RAM:out.raw]
+ *                [SEEK=ms [AFTER=ms]] [PLAY] [UNIT=n]
+ *
+ * Loads the AAR app in service mode, serves its file requests with aar_serve,
+ * sends OPEN for FILE and reads the PCM ring as Ambiance would:
+ *   - PLAY: through ahi.device (16-bit stereo at the track's rate), in real
+ *     time;
+ *   - TO: into a file of S16BE stereo, as fast as the card gives it;
+ *   - neither: thrown away, as fast as the card gives it (a speed test).
+ * SEEK asks for a seek once AFTER ms of sound (default 3000) has been read.
+ * At the end it prints the times: wall clock, the 68k's reads of the card,
+ * and the app's own decode time (its STATS).
+ *
+ * Build: see the Makefile (make client). Needs aar.library (ZZ9000 firmware
+ * with AAR 0.6) and, for PLAY, AHI.
+ *
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Brian King
+ */
+#include <exec/types.h>
+#include <exec/memory.h>
+#include <exec/tasks.h>
+#include <devices/ahi.h>
+#include <devices/timer.h>
+#include <dos/dos.h>
+#include <dos/rdargs.h>
+#include <graphics/gfxbase.h>
+#include <intuition/intuition.h>
+#include <proto/exec.h>
+#include <proto/dos.h>
+#include <proto/timer.h>
+#include <proto/aar.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <libraries/aar_serve.h>
+
+#include "ambaudio.h"
+
+struct Library *AARBase;
+struct GfxBase *GfxBase;
+struct IntuitionBase *IntuitionBase;
+struct Device *TimerBase;
+
+static const char version[] = "$VER: AmbAudioTest 0.1 (29.11.2026)";
+
+#define TEMPLATE "APP/A,FILE/A,TO/K,SEEK/K/N,AFTER/K/N,PLAY/S,UNIT/K/N"
+enum { A_APP, A_FILE, A_TO, A_SEEK, A_AFTER, A_PLAY, A_UNIT, A_COUNT };
+
+/* ---- time ----------------------------------------------------------------------- */
+
+static struct timerequest *treq;
+static ULONG eclock_hz;
+
+static int timer_open(void)
+{
+    struct MsgPort *p = CreateMsgPort();
+    struct EClockVal e;
+
+    if (!p)
+        return 0;
+    treq = (struct timerequest *)CreateIORequest(p, sizeof *treq);
+    if (!treq || OpenDevice((CONST_STRPTR)TIMERNAME, UNIT_ECLOCK, (struct IORequest *)treq, 0)) {
+        if (treq)
+            DeleteIORequest((struct IORequest *)treq);
+        DeleteMsgPort(p);
+        treq = NULL;
+        return 0;
+    }
+    TimerBase = treq->tr_node.io_Device;
+    eclock_hz = ReadEClock(&e);
+    return 1;
+}
+
+static void timer_close(void)
+{
+    if (treq) {
+        struct MsgPort *p = treq->tr_node.io_Message.mn_ReplyPort;
+        CloseDevice((struct IORequest *)treq);
+        DeleteIORequest((struct IORequest *)treq);
+        DeleteMsgPort(p);
+    }
+}
+
+/* Microseconds, from the E clock. */
+static unsigned long long now_us(void)
+{
+    struct EClockVal e;
+    unsigned long long t;
+
+    ReadEClock(&e);
+    t = ((unsigned long long)e.ev_hi << 32) | e.ev_lo;
+    return t * 1000000ULL / eclock_hz;
+}
+
+/* ---- messages --------------------------------------------------------------------- */
+
+static ULONG getw(const AARMessage *m, int i)
+{
+    ULONG v;
+    memcpy(&v, m->bytes + 4 * i, 4); /* big-endian on the wire: native here */
+    return v;
+}
+
+static LONG send(AARHandle *h, ULONG type, ULONG w1, ULONG w2)
+{
+    AARMessage m;
+    ULONG w[8] = { 0 };
+
+    w[0] = type;
+    w[1] = w1;
+    w[2] = w2;
+    memcpy(m.bytes, w, 32);
+    return AARSendMessage(h, &m);
+}
+
+/* ---- AHI ---------------------------------------------------------------------------- */
+
+#define AHI_SLOTS 2
+
+typedef struct ahi {
+    struct MsgPort    *port;
+    struct AHIRequest *req[AHI_SLOTS];
+    UBYTE             *buf[AHI_SLOTS];
+    int                busy[AHI_SLOTS];
+    int                last;          /* the slot sent last, -1 none */
+    ULONG              chunk;         /* bytes a slot */
+    ULONG              rate;
+    int                open;
+    ULONG              played;        /* bytes handed to AHI */
+} ahi;
+
+static int ahi_open(ahi *a, int unit)
+{
+    int i;
+
+    memset(a, 0, sizeof *a);
+    a->last = -1;
+    a->port = CreateMsgPort();
+    if (!a->port)
+        return 0;
+    a->req[0] = (struct AHIRequest *)CreateIORequest(a->port, sizeof(struct AHIRequest));
+    if (!a->req[0])
+        return 0;
+    a->req[0]->ahir_Version = 4;
+    if (OpenDevice((CONST_STRPTR)AHINAME, (ULONG)unit, (struct IORequest *)a->req[0], 0))
+        return 0;
+    a->open = 1;
+    for (i = 1; i < AHI_SLOTS; i++) {
+        a->req[i] = (struct AHIRequest *)AllocVec(sizeof(struct AHIRequest), MEMF_PUBLIC);
+        if (!a->req[i])
+            return 0;
+        CopyMem(a->req[0], a->req[i], sizeof(struct AHIRequest));
+    }
+    return 1;
+}
+
+static int ahi_buffers(ahi *a, ULONG rate)
+{
+    int i;
+
+    a->rate = rate;
+    a->chunk = (rate / 10u) * AMB_FRAME_BYTES; /* 100 ms a slot */
+    for (i = 0; i < AHI_SLOTS; i++) {
+        a->buf[i] = (UBYTE *)AllocVec(a->chunk, MEMF_PUBLIC);
+        if (!a->buf[i])
+            return 0;
+    }
+    return 1;
+}
+
+/* Takes back the requests AHI has finished. */
+static void ahi_reap(ahi *a)
+{
+    int i;
+
+    for (i = 0; i < AHI_SLOTS; i++)
+        if (a->busy[i] && CheckIO((struct IORequest *)a->req[i])) {
+            WaitIO((struct IORequest *)a->req[i]);
+            a->busy[i] = 0;
+        }
+}
+
+static int ahi_free_slot(ahi *a)
+{
+    int i;
+
+    for (i = 0; i < AHI_SLOTS; i++)
+        if (!a->busy[i])
+            return i;
+    return -1;
+}
+
+static void ahi_send(ahi *a, int i, ULONG bytes)
+{
+    struct AHIRequest *r = a->req[i];
+
+    r->ahir_Std.io_Command = CMD_WRITE;
+    r->ahir_Std.io_Data = a->buf[i];
+    r->ahir_Std.io_Length = bytes;
+    r->ahir_Std.io_Offset = 0;
+    r->ahir_Frequency = a->rate;
+    r->ahir_Type = AHIST_S16S;
+    r->ahir_Volume = 0x10000;
+    r->ahir_Position = 0x8000;
+    r->ahir_Link = (a->last >= 0 && a->busy[a->last]) ? a->req[a->last] : NULL;
+    SendIO((struct IORequest *)r);
+    a->busy[i] = 1;
+    a->last = i;
+    a->played += bytes;
+}
+
+static int ahi_idle(ahi *a)
+{
+    int i;
+    for (i = 0; i < AHI_SLOTS; i++)
+        if (a->busy[i])
+            return 0;
+    return 1;
+}
+
+static void ahi_close(ahi *a)
+{
+    int i;
+
+    for (i = 0; i < AHI_SLOTS; i++)
+        if (a->busy[i]) {
+            AbortIO((struct IORequest *)a->req[i]);
+            WaitIO((struct IORequest *)a->req[i]);
+        }
+    if (a->open)
+        CloseDevice((struct IORequest *)a->req[0]);
+    for (i = 0; i < AHI_SLOTS; i++)
+        if (a->buf[i])
+            FreeVec(a->buf[i]);
+    for (i = 1; i < AHI_SLOTS; i++)
+        if (a->req[i])
+            FreeVec(a->req[i]);
+    if (a->req[0])
+        DeleteIORequest((struct IORequest *)a->req[0]);
+    if (a->port)
+        DeleteMsgPort(a->port);
+}
+
+/* ---- the client -------------------------------------------------------------------- */
+
+typedef struct client {
+    AARHandle          *h;
+    struct AARSharedMap ctl, ring;
+    int                 have_ctl, have_ring;
+    ULONG               gran, ring_bytes;
+    ULONG               r;            /* read count */
+    ULONG               rate;
+    int                 opened, seeking, ended, closed, stats;
+    ULONG               final;
+    LONG                status;
+    /* statistics */
+    unsigned long long  copy_us, t_open, t_first;
+    ULONG               copied;
+    ULONG               st_frames, st_decode_ms, st_audio_ms, st_heap_kib;
+} client;
+
+static ULONG ring_write_count(client *c)
+{
+    volatile ULONG *w = (volatile ULONG *)((UBYTE *)c->ctl.base + AMB_CTL_WRITE(c->gran));
+
+    AARSharedAcquire(c->h, &c->ctl, AMB_CTL_WRITE(c->gran), 4);
+    return *w;
+}
+
+static void set_read(client *c, ULONG r)
+{
+    volatile ULONG *p = (volatile ULONG *)((UBYTE *)c->ctl.base + AMB_CTL_READ(c->gran));
+
+    c->r = r;
+    *p = r;
+    AARSharedPublish(c->h, &c->ctl, AMB_CTL_READ(c->gran), 4);
+}
+
+/* Copies up to n bytes of PCM out of the ring (n a multiple of 4). */
+static ULONG take(client *c, UBYTE *dst, ULONG n)
+{
+    ULONG w = ring_write_count(c), avail = w - c->r, pos, first;
+    unsigned long long t0;
+
+    if (c->ended && c->r + avail > c->final)
+        avail = c->final - c->r;
+    if (n > avail)
+        n = avail;
+    n &= ~3UL;
+    if (!n)
+        return 0;
+    t0 = now_us();
+    pos = c->r & (c->ring_bytes - 1);
+    first = c->ring_bytes - pos;
+    if (first > n)
+        first = n;
+    AARSharedAcquire(c->h, &c->ring, pos, first);
+    CopyMem((UBYTE *)c->ring.base + pos, dst, first);
+    if (n > first) {
+        AARSharedAcquire(c->h, &c->ring, 0, n - first);
+        CopyMem(c->ring.base, dst + first, n - first);
+    }
+    c->copy_us += now_us() - t0;
+    c->copied += n;
+    set_read(c, c->r + n);
+    return n;
+}
+
+static void on_message(client *c, const AARMessage *m)
+{
+    ULONG t = getw(m, 0);
+    LONG rc;
+
+    switch (t) {
+    case AMB_A_HELLO:
+        c->gran = getw(m, 4);
+        c->ring_bytes = getw(m, 6);
+        printf("HELLO: protocol %lu, granule %lu, ring %lu bytes, codecs 0x%lx\n",
+               (unsigned long)getw(m, 1), (unsigned long)c->gran, (unsigned long)c->ring_bytes,
+               (unsigned long)getw(m, 7));
+        memset(&c->ctl, 0, sizeof c->ctl);
+        c->ctl.size = sizeof c->ctl;
+        rc = AARSharedMap(c->h, getw(m, 2), getw(m, 3), 0, &c->ctl);
+        if (rc == AAR_OK) {
+            c->have_ctl = 1;
+            memset(&c->ring, 0, sizeof c->ring);
+            c->ring.size = sizeof c->ring;
+            rc = AARSharedMap(c->h, getw(m, 5), getw(m, 6), 0, &c->ring);
+            if (rc == AAR_OK)
+                c->have_ring = 1;
+        }
+        if (rc != AAR_OK)
+            printf("AARSharedMap failed (%ld)\n", (long)rc);
+        else
+            printf("  maps: ctl flags 0x%lx, ring flags 0x%lx (1 uncached, 2 coherent)\n",
+                   (unsigned long)c->ctl.flags, (unsigned long)c->ring.flags);
+        break;
+    case AMB_A_OPENED:
+        c->status = (LONG)getw(m, 1);
+        if (c->status) {
+            printf("OPENED: failed (%ld)\n", (long)c->status);
+            c->ended = 1;
+            c->final = c->r;
+            break;
+        }
+        c->rate = getw(m, 2);
+        printf("OPENED: %lu Hz, %lu channels, %lu ms, %lu bit/s (in %lu ms)\n",
+               (unsigned long)c->rate, (unsigned long)getw(m, 3), (unsigned long)getw(m, 4),
+               (unsigned long)getw(m, 5), (unsigned long)((now_us() - c->t_open) / 1000ULL));
+        set_read(c, getw(m, 7));
+        c->opened = 1;
+        break;
+    case AMB_A_SEEKED:
+        printf("SEEKED: status %ld, at %lu ms\n", (long)(LONG)getw(m, 1), (unsigned long)getw(m, 2));
+        set_read(c, getw(m, 7));
+        c->seeking = 0;
+        break;
+    case AMB_A_END:
+        c->final = getw(m, 2);
+        c->ended = 1;
+        if (getw(m, 1))
+            printf("END: error %ld\n", (long)(LONG)getw(m, 1));
+        break;
+    case AMB_A_CLOSED:
+        c->closed = 1;
+        break;
+    case AMB_A_STATS:
+        c->st_frames = getw(m, 1);
+        c->st_decode_ms = getw(m, 2);
+        c->st_audio_ms = getw(m, 3);
+        c->st_heap_kib = getw(m, 5);
+        c->stats = 1;
+        break;
+    default:
+        break;
+    }
+}
+
+static int stack_ok(void)
+{
+    struct Task *task = FindTask(NULL);
+    return (ULONG)task->tc_SPUpper - (ULONG)task->tc_SPLower >= AAR_SERVE_MIN_STACK;
+}
+
+int main(void)
+{
+    static client c;
+    static ahi a;
+    static UBYTE sink[32768];
+    LONG args[A_COUNT] = { 0 };
+    struct RDArgs *rd;
+    const char *app_argv[1] = { "ambaudio" };
+    aar_serve *s = NULL;
+    aar_serve_config cfg;
+    struct aar_serve_result res;
+    BPTR out = 0;
+    ULONG reason = 0, seek_ms = 0, after_ms = 3000, unit = AHI_DEFAULT_UNIT;
+    int play, want_seek = 0, sent_seek = 0, code = 20, quit_sent = 0;
+    unsigned long long t_start = 0;
+    LONG rc;
+
+    (void)version;
+    rd = ReadArgs((CONST_STRPTR)TEMPLATE, args, NULL);
+    if (!rd) {
+        PrintFault(IoErr(), (CONST_STRPTR)"AmbAudioTest");
+        return 10;
+    }
+    play = args[A_PLAY] != 0;
+    if (args[A_SEEK]) {
+        seek_ms = *(ULONG *)args[A_SEEK];
+        want_seek = 1;
+    }
+    if (args[A_AFTER])
+        after_ms = *(ULONG *)args[A_AFTER];
+    if (args[A_UNIT])
+        unit = *(ULONG *)args[A_UNIT];
+    if (!stack_ok()) {
+        puts("AmbAudioTest: run Stack 32768 first.");
+        FreeArgs(rd);
+        return 10;
+    }
+    if (!timer_open()) {
+        puts("AmbAudioTest: no timer.device");
+        FreeArgs(rd);
+        return 20;
+    }
+
+    AARBase = OpenLibrary((CONST_STRPTR)AAR_LIB_NAME, AAR_LIB_VERSION);
+    GfxBase = (struct GfxBase *)OpenLibrary((CONST_STRPTR)"graphics.library", 39);
+    IntuitionBase = (struct IntuitionBase *)OpenLibrary((CONST_STRPTR)"intuition.library", 39);
+    if (!AARBase || !GfxBase || !IntuitionBase) {
+        puts("AmbAudioTest: needs aar.library (ZZ9000 firmware with AAR) and OS 3.0+");
+        goto done;
+    }
+    {
+        AARInfo info;
+        memset(&info, 0, sizeof info);
+        info.size = sizeof info;
+        if (AARQuery(&info) == AAR_OK)
+            printf("aar.library %ld.%ld: API %lu.%lu, platform %lu, shared granule %lu\n",
+                   (long)AARBase->lib_Version, (long)AARBase->lib_Revision,
+                   (unsigned long)info.api_major, (unsigned long)info.api_minor,
+                   (unsigned long)info.platform_id, (unsigned long)info.shared_granule);
+    }
+    if (play && !ahi_open(&a, (int)unit)) {
+        puts("AmbAudioTest: cannot open ahi.device");
+        goto done;
+    }
+    if (args[A_TO]) {
+        out = Open((CONST_STRPTR)args[A_TO], MODE_NEWFILE);
+        if (!out) {
+            PrintFault(IoErr(), (CONST_STRPTR)args[A_TO]);
+            goto done;
+        }
+    }
+
+    rc = AAROpen(&c.h, NULL, &reason);
+    if (rc != AAR_OK) {
+        printf("AmbAudioTest: no claim (%ld, reason %lu)\n", (long)rc, (unsigned long)reason);
+        goto done;
+    }
+    t_start = now_us();
+    rc = AARLoadFile(c.h, (const char *)args[A_APP]);
+    if (rc == AAR_OK)
+        rc = AARStart(c.h, app_argv, 1);
+    if (rc != AAR_OK) {
+        printf("AmbAudioTest: cannot start %s (%ld)\n", (char *)args[A_APP], (long)rc);
+        goto done;
+    }
+    printf("app loaded and started in %lu ms\n", (unsigned long)((now_us() - t_start) / 1000ULL));
+
+    aar_serve_config_default(&cfg);
+    cfg.flags = AAR_SERVEF_USE_SIGNAL | AAR_SERVEF_NO_INPUT_WINDOW | AAR_SERVEF_KEEP_MESSAGES |
+                AAR_SERVEF_ABS_PATHS;
+    cfg.groups = AAR_GROUP_SERVICES; /* no display or audio served */
+    cfg.poll_us = 10000UL;
+    cfg.screen_title = (CONST_STRPTR)"AmbAudioTest";
+    rc = aar_serve_create(c.h, &cfg, &s);
+    if (rc != AAR_OK) {
+        printf("AmbAudioTest: cannot serve (%ld)\n", (long)rc);
+        AARStop(c.h);
+        goto done;
+    }
+
+    for (;;) {
+        ULONG mine = SIGBREAKF_CTRL_C | (play ? 1UL << a.port->mp_SigBit : 0UL);
+        ULONG got;
+        AARMessage m;
+        int busy = 0;
+
+        /* Without PLAY, read as fast as the card gives; the heartbeat wakes us. */
+        got = Wait(mine | aar_serve_sigmask(s));
+        do {
+            if (got & SIGBREAKF_CTRL_C) {
+                puts("*** Break");
+                aar_serve_stop(s);
+                got &= ~SIGBREAKF_CTRL_C;
+            }
+            rc = aar_serve_step(s, got);
+            got = 0;
+            if (rc != AAR_SERVE_CONTINUE)
+                break;
+            while (AARGetMessage(c.h, &m) == AAR_OK) {
+                on_message(&c, &m);
+                if (getw(&m, 0) == AMB_A_HELLO && c.have_ring) {
+                    UBYTE *req = (UBYTE *)c.ctl.base + AMB_CTL_REQ(c.gran);
+                    ULONG len = strlen((char *)args[A_FILE]);
+                    if (len >= AMB_REQ_BYTES)
+                        len = AMB_REQ_BYTES - 1;
+                    CopyMem((APTR)args[A_FILE], req, len);
+                    req[len] = 0;
+                    AARSharedPublish(c.h, &c.ctl, AMB_CTL_REQ(c.gran), AMB_REQ_BYTES);
+                    c.t_open = now_us();
+                    send(c.h, AMB_C_OPEN, len, 0);
+                }
+                if (getw(&m, 0) == AMB_A_OPENED && c.opened && play && !ahi_buffers(&a, c.rate)) {
+                    puts("AmbAudioTest: no memory for AHI buffers");
+                    aar_serve_stop(s);
+                }
+            }
+            busy = 0;
+            if (c.opened && !c.seeking && !quit_sent) {
+                if (play) {
+                    int i;
+                    ahi_reap(&a);
+                    while ((i = ahi_free_slot(&a)) >= 0) {
+                        ULONG n = take(&c, a.buf[i], a.chunk);
+                        if (!n)
+                            break;
+                        if (!c.t_first)
+                            c.t_first = now_us();
+                        ahi_send(&a, i, n);
+                    }
+                } else {
+                    ULONG n = take(&c, sink, sizeof sink);
+                    if (n) {
+                        if (!c.t_first)
+                            c.t_first = now_us();
+                        if (out)
+                            Write(out, sink, n);
+                        busy = 1;
+                    }
+                }
+                if (want_seek && !sent_seek && c.rate &&
+                    (unsigned long long)(c.copied / AMB_FRAME_BYTES) * 1000ULL / c.rate >= after_ms) {
+                    send(c.h, AMB_C_SEEK, seek_ms, 0);
+                    c.seeking = 1;
+                    sent_seek = 1;
+                }
+                if (c.ended && c.r == c.final && (!play || ahi_idle(&a)) && !c.stats) {
+                    send(c.h, AMB_C_STATS, 0, 0);
+                    c.stats = -1;
+                }
+            }
+            if (c.stats == 1 && !quit_sent) {
+                send(c.h, AMB_C_QUIT, 0, 0);
+                quit_sent = 1;
+            }
+        } while (busy);
+        if (rc != AAR_SERVE_CONTINUE)
+            break;
+    }
+
+    {
+        unsigned long long wall = now_us() - c.t_open;
+        ULONG audio_ms = c.rate ? (ULONG)((unsigned long long)(c.copied / AMB_FRAME_BYTES) * 1000ULL / c.rate) : 0;
+        ULONG copy_ms = (ULONG)(c.copy_us / 1000ULL);
+        printf("\n%lu ms of sound (%lu bytes) in %lu ms from OPEN; first PCM after %lu ms\n",
+               (unsigned long)audio_ms, (unsigned long)c.copied, (unsigned long)(wall / 1000ULL),
+               (unsigned long)(c.t_first ? (c.t_first - c.t_open) / 1000ULL : 0));
+        if (copy_ms)
+            printf("68k reads of the ring: %lu ms, %lu KB/s\n", (unsigned long)copy_ms,
+                   (unsigned long)((unsigned long long)c.copied * 1000ULL / 1024ULL / (c.copy_us / 1000ULL)));
+        if (c.stats == 1)
+            printf("app: %lu frames decoded in %lu ms of ARM time for %lu ms of sound (%lu.%02lux real time), heap %lu KiB\n",
+                   (unsigned long)c.st_frames, (unsigned long)c.st_decode_ms,
+                   (unsigned long)c.st_audio_ms,
+                   (unsigned long)(c.st_decode_ms ? c.st_audio_ms / c.st_decode_ms : 0),
+                   (unsigned long)(c.st_decode_ms ? (c.st_audio_ms * 100UL / c.st_decode_ms) % 100UL : 0),
+                   (unsigned long)c.st_heap_kib);
+        if (play)
+            printf("AHI: %lu bytes played\n", (unsigned long)a.played);
+    }
+    memset(&res, 0, sizeof res);
+    res.size = sizeof res;
+    if (aar_serve_result(s, &res) == AAR_OK) {
+        printf("app ended: exit %ld, end reason %lu\n", (long)res.exit_code, (unsigned long)res.end_reason);
+        code = c.status ? 10 : 0;
+    }
+
+done:
+    if (s)
+        aar_serve_destroy(s);
+    if (c.h) {
+        if (c.have_ring)
+            AARSharedUnmap(c.h, &c.ring);
+        if (c.have_ctl)
+            AARSharedUnmap(c.h, &c.ctl);
+        AARClose(c.h);
+    }
+    if (play)
+        ahi_close(&a);
+    if (out)
+        Close(out);
+    if (IntuitionBase)
+        CloseLibrary((struct Library *)IntuitionBase);
+    if (GfxBase)
+        CloseLibrary((struct Library *)GfxBase);
+    if (AARBase)
+        CloseLibrary(AARBase);
+    timer_close();
+    FreeArgs(rd);
+    return code;
+}

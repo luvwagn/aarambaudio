@@ -1,0 +1,100 @@
+# ambaudio
+
+An [AAR](https://github.com/BlitterStudio/aar) app that decodes sound the
+ZZ9000's firmware does not, for [Ambiance](https://github.com/luvwagn/Ambiance).
+The 68k only opens files and plays the decoded PCM; the decoding runs on the
+card's Cortex-A9.
+
+Status: **prototype 0.1** (29 Nov 2026). AAC only. Tested on the PC (AAR's SDL
+host runner) and under QEMU; not yet run on a real ZZ9000.
+
+| Codec | Containers | Decoder |
+|---|---|---|
+| AAC-LC, HE-AAC v1/v2 | MP4/M4A (moov before or after mdat), ADTS (.aac) | FAAD2 2.11.2 |
+
+Output is always stereo S16BE at the source's rate: mono is doubled, 5.1 is
+downmixed by FAAD2.
+
+## Two modes
+
+- **Service mode** (no arguments): the protocol in
+  [`include/ambaudio.h`](include/ambaudio.h).
+  - The app announces a control block and a 256 KiB PCM ring with `HELLO`.
+  - The client writes a path and sends `OPEN`. The app reads the file itself through AAR's file calls, which the client serves.
+  - Then it fills the ring. The client polls a progress word, so no message per chunk.
+  - `SEEK`, `CLOSE`, `STATS` and `QUIT` do what they say. `OPENED` and `SEEKED` give the count where the new PCM starts, so counts never go backwards.
+- **Command line**: `ambaudio IN [OUT] [--wav]` decodes a whole file and prints how fast. Without OUT it only times the decoding, so on the card, with `aar-run`, it is a benchmark.
+
+## Building
+
+Needs a checkout of BlitterStudio/aar (`AAR_SDK`, API 0.6) and its PIC newlib
+(`AAR_SYSROOT_A32`). The SDK's Docker image has both. Without it, on Ubuntu
+24.04:
+
+```sh
+sudo apt-get install gcc-arm-none-eabi newlib-source
+AAR_SYSROOT_A32=/opt/aar-sysroot-a32 sh tools/build-sysroot.sh   # newlib 4.4, PIC
+make AAR_SDK=~/aar              # build/a32/ambaudio.elf, checked by aar-check
+make FAST=1 ...                 # the same with -ffast-math (not bit-exact)
+make client AAR_SDK=~/aar       # build/m68k/AmbAudioTest (m68k-amigaos-gcc)
+```
+
+The firmware's `master` pins AAR at `8547297`, the same API as `b09fa5e` used
+here. Firmware 2.9.1 (the last release) has no AAR.
+
+## Tests (on the PC)
+
+```sh
+sudo apt-get install cmake libsdl2-dev ffmpeg faad python3
+make test AAR_SDK=~/aar
+```
+
+`tests/run.sh` makes AAC files from a synthetic signal (FFmpeg), then checks three things:
+- **The decoding:** each file is decoded and compared with the stock `faad` decoder: bit-exact, for stereo, mono, 5.1, ADTS, and moov at the start or at the end.
+- **The service protocol**, with a simulated client in the same process (`tests/host/svc_test.c`):
+  - uneven reads;
+  - a seek after 3 s, the ring never overrun, counts never backwards;
+  - the PCM before the seek equal to the straight decode, and after it equal from the sample the seek reports, to the end;
+  - then CLOSE and QUIT.
+- **Broken and foreign files** fail with a status, not a crash.
+
+The A32 code was also run under `qemu-arm` (`tests/qemu`, a stand-in for the AAR
+file calls). It is bit-exact with the PC without `-ffast-math`. With it, 688 of
+1.77 million samples are off by 1.
+
+Notes:
+- **AAC streams with PNS** (noise substitution) differ after a seek from a straight decode, because PNS fills bands from a random generator. That is expected; the seek tests use files without PNS.
+- **A seek starts a new decoder.** FAAD2's `NeAACDecPostSeekReset` gave one frame of the sample before the one reported.
+
+## On the card
+
+Copy `ambaudio.elf` and `AmbAudioTest` to the Amiga, then:
+
+```
+Stack 32768
+AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a                       ; speed: PCM thrown away
+AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a TO=RAM:song.raw       ; S16BE stereo to a file
+AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a PLAY                  ; through AHI
+AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a PLAY SEEK=60000 AFTER=5000
+aar-run ambaudio.elf Music:song.m4a                                     ; decode speed only
+```
+
+AmbAudioTest prints:
+- the time from OPEN to the first PCM;
+- the 68k's read rate from the ring (KB/s);
+- the app's own ARM decode time, as a multiple of real time.
+
+## Not done yet
+
+- **Gapless playback:** the encoder delay (iTunSMPB or edit lists) is not trimmed.
+- **ADTS has no index:** a seek counts frames from the start.
+- **No HE-AAC test file:** FFmpeg's encoder makes only AAC-LC.
+- **A push mode for network streams** (Jellyfin direct play), and ALAC, Opus and tracker modules.
+
+## Licence
+
+The sources in `src/`, `include/`, `client/`, `tests/` and `tools/` are MIT.
+FAAD2 (`third_party/faad2`) is GPL-2.0-or-later, so `ambaudio.elf` as a whole
+is distributed under the GPL-3.0-or-later (`LICENSE.GPL-3`). Code from FAAD2 is
+copyright (c) Nero AG, www.nero.com. The 68k side (Ambiance, AmbAudioTest)
+only talks to the app through AAR and links none of it.

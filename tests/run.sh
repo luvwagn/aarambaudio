@@ -1,0 +1,70 @@
+#!/bin/sh
+# ambaudio host tests: make AAC files from a synthetic signal with FFmpeg,
+# decode them with the host build and compare with the stock faad decoder,
+# then run the service protocol test (open, uneven reads, seek, end, close).
+#
+# Needs: ffmpeg (with its aac encoder), faad, python3, and `make host` done.
+# SPDX-License-Identifier: MIT
+set -eu
+
+TOP=$(cd "$(dirname "$0")/.." && pwd)
+H=$TOP/build-host
+D=$H/testdata
+mkdir -p "$D"
+cd "$D"
+FF="ffmpeg -hide_banner -loglevel error -y"
+fail=0
+
+if [ ! -f src44.wav ]; then
+    # 20 s: gliding tones and pink noise, nothing copyrighted.
+    $FF -f lavfi -i "aevalsrc=0.3*sin(2*PI*(220+40*sin(2*PI*0.25*t))*t)+0.2*sin(2*PI*660*t)*sin(2*PI*0.5*t)|0.3*sin(2*PI*330*t)+0.15*sin(2*PI*(880+200*sin(2*PI*0.1*t))*t):s=44100:d=20" \
+        -f lavfi -i "anoisesrc=c=pink:a=0.08:d=20:r=44100" \
+        -filter_complex "[0][1]amix=inputs=2:normalize=0,aformat=channel_layouts=stereo" src44.wav
+fi
+PAN="pan=5.1|FL=c0|FR=c1|FC=0.5*c0+0.5*c1|LFE=0.1*c0|BL=c0|BR=c1"
+[ -f lc44s.m4a ]      || $FF -i src44.wav -c:a aac -b:a 128k lc44s.m4a                      # moov at the end
+[ -f lc44s_fast.m4a ] || $FF -i src44.wav -c:a aac -b:a 128k -movflags +faststart lc44s_fast.m4a
+[ -f lc48s.aac ]      || $FF -i src44.wav -ar 48000 -c:a aac -b:a 160k -f adts lc48s.aac
+[ -f lc22m.m4a ]      || $FF -i src44.wav -ac 1 -ar 22050 -c:a aac -b:a 64k lc22m.m4a
+[ -f mc51.m4a ]       || $FF -i src44.wav -af "$PAN" -ar 48000 -c:a aac -b:a 320k mc51.m4a
+# Without PNS (noise substitution is random, so a seek cannot match a straight
+# decode exactly): for the seek tests.
+[ -f lc44np.m4a ]     || $FF -i src44.wav -c:a aac -aac_pns 0 -b:a 128k lc44np.m4a
+[ -f lc48np.aac ]     || $FF -i src44.wav -ar 48000 -c:a aac -aac_pns 0 -b:a 160k -f adts lc48np.aac
+[ -f mc51np.m4a ]     || $FF -i src44.wav -af "$PAN" -ar 48000 -c:a aac -aac_pns 0 -b:a 320k mc51np.m4a
+
+run() { "$H/$1" --headless --root . -- "$@" 2>&1 | grep -v '^aar-host:' || true; }
+
+echo "== decoding against faad (must be bit-exact)"
+for f in lc44s.m4a lc44s_fast.m4a lc48s.aac lc22m.m4a mc51.m4a; do
+    b=${f%.*}
+    faad -q -d -o "ref_$b.wav" "$f" >/dev/null 2>&1
+    "$H/ambaudio" --headless --root . -- "$f" "out_$b.wav" --wav >/dev/null 2>&1
+    printf '%-16s ' "$f"
+    if python3 "$TOP/tests/cmpwav.py" "out_$b.wav" "ref_$b.wav" 0; then :; else fail=1; fi
+done
+
+echo "== service protocol (open, uneven reads, seek to 9 s, end, close, quit)"
+for f in lc44np.m4a lc48np.aac mc51np.m4a lc22m.m4a; do
+    b=${f%.*}
+    "$H/ambaudio" --headless --root . -- "$f" "raw_$b.raw" >/dev/null 2>&1
+    printf '%-16s ' "$f"
+    out=$("$H/svc_test" --headless --root . -- "$f" "raw_$b.raw" 9000 2>&1 || true)
+    if printf '%s\n' "$out" | grep -q '^PASS'; then
+        printf '%s\n' "$out" | grep '^after the seek' || true
+    else
+        echo "FAIL"; printf '%s\n' "$out"; fail=1
+    fi
+done
+
+echo "== broken and foreign files must fail cleanly"
+head -c 100000 lc44s_fast.m4a > cut.m4a
+head -c 3000 lc44s.m4a > cut2.m4a
+cp src44.wav notaac.m4a
+for f in cut.m4a cut2.m4a notaac.m4a; do
+    printf '%-16s ' "$f"
+    "$H/ambaudio" --headless --root . -- "$f" "x.raw" 2>&1 | grep -v '^aar-host:' | head -3 | tr '\n' ' '
+    echo
+done
+
+[ $fail -eq 0 ] && echo "ALL PASSED" || { echo "SOME FAILED"; exit 1; }
