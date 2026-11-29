@@ -7,7 +7,7 @@ ZZ9000's firmware does not, for [Ambiance](https://github.com/luvwagn/Ambiance).
 The 68k only opens files and plays the decoded PCM; the decoding runs on the
 card's Cortex-A9.
 
-Status: **prototype 0.1** (29 Nov 2026). AAC only. Tested on the PC (AAR's SDL
+Status: **prototype 0.2** (29 Nov 2026). AAC only. Tested on the PC (AAR's SDL
 host runner) and under QEMU; not yet run on a real ZZ9000.
 
 | Codec | Containers | Decoder |
@@ -25,6 +25,11 @@ downmixed by FAAD2.
   - The client writes a path and sends `OPEN`. The app reads the file itself through AAR's file calls, which the client serves.
   - Then it fills the ring. The client polls a progress word, so no message per chunk.
   - `SEEK`, `CLOSE`, `STATS` and `QUIT` do what they say. `OPENED` and `SEEKED` give the count where the new PCM starts, so counts never go backwards.
+  - **The audio-group route** (protocol 2): with `AMB_OPEN_AUDIO`, the app plays the track through AAR's audio group instead, on the route the client gave its claim. On the ZZ9000 the default route is the ZZ9000AX, so the PCM never crosses the bus.
+    - It is taken only when the runtime grants the track's own rate: 22050, 44100 or 48000 Hz. Firmware master from `573ef07` grants all three; older AAR firmware grants 22050 Hz only. Otherwise the track uses the ring, and `OPENED` says which route and why.
+    - The progress word then counts bytes *played*, so the client's position arithmetic is unchanged.
+    - About 0.2 s is kept queued. `PAUSE` and `VOLUME` act on this route only; the client does its own on the ring.
+    - A tap in the control block holds the newest 512 frames and their peaks, for the client's meters and spectrum.
 - **Command line**: `ambaudio IN [OUT] [--wav]` decodes a whole file and prints how fast. Without OUT it only times the decoding, so on the card, with `aar-run`, it is a benchmark.
 
 ## Building
@@ -63,13 +68,17 @@ sudo apt-get install cmake libsdl2-dev ffmpeg faad python3
 make test AAR_SDK=~/aar
 ```
 
-`tests/run.sh` makes AAC files from a synthetic signal (FFmpeg), then checks three things:
+`tests/run.sh` makes AAC files from a synthetic signal (FFmpeg), then checks four things:
 - **The decoding:** each file is decoded and compared with the stock `faad` decoder: bit-exact, for stereo, mono, 5.1, ADTS, and moov at the start or at the end.
 - **The service protocol**, with a simulated client in the same process (`tests/host/svc_test.c`):
   - uneven reads;
   - a seek after 3 s, the ring never overrun, counts never backwards;
   - the PCM before the seek equal to the straight decode, and after it equal from the sample the seek reports, to the end;
   - then CLOSE and QUIT.
+- **The audio-group route**, through the host runner's null output (`--audio-null --audio-dump`):
+  - what the output played equals the straight decode, byte for byte, for 44.1 and 48 kHz, 5.1 and mono;
+  - while paused the played count stands still; at `VOLUME 0` the tap's peaks are 0; a seek and the END count line up;
+  - a 32 kHz track falls back to the ring, with the rate as the reason.
 - **Broken and foreign files** fail with a status, not a crash.
 
 The A32 code was also run under `qemu-arm` (`tests/qemu`, a stand-in for the AAR
@@ -96,6 +105,8 @@ AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a                       ; speed:
 AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a TO=RAM:song.raw       ; S16BE stereo to a file
 AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a PLAY                  ; through AHI
 AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a PLAY SEEK=60000 AFTER=5000
+AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a CARD                  ; on the ZZ9000AX, no 68k round trip
+AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a CARD VOLUME=50 PAUSEAT=5000 SEEK=60000 AFTER=10000
 aar-run ambaudio.elf Music:song.m4a                                     ; decode speed only
 ```
 
