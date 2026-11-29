@@ -1,6 +1,14 @@
 /*
  * ambaudio: the service side of the protocol in ambaudio.h.
  *
+ * Two routes for a track's PCM:
+ *   - the ring: S16BE into a shared ring the client reads (version 1);
+ *   - the audio group: S16LE into aar_audio's ring, played by the platform's
+ *     output or AHI, on the route the client gave its claim (version 2).
+ * The write count means "bytes the client has to play from" on the first and
+ * "bytes played" on the second, so the client's position arithmetic is the
+ * same for both.
+ *
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Brian King
  */
@@ -64,17 +72,21 @@ static void publish_count(svc *s)
 int svc_init(svc *s, const svc_ops *ops)
 {
     aar_info info;
+    uint32_t tap;
     int rc;
 
     memset(s, 0, sizeof *s);
     s->ops = ops;
+    s->volume = 65536u;
     memset(&info, 0, sizeof info);
     info.size = sizeof info;
     aar_get_info(&info);
     s->granule = info.shared_granule ? info.shared_granule : 4096u;
     if (s->granule < 64)
         s->granule = 64;
-    rc = aar_shared_alloc(2u * s->granule + (AMB_REQ_BYTES > s->granule ? AMB_REQ_BYTES : s->granule),
+    /* write count, read count, request area, tap: each from its own granule */
+    tap = (AMB_TAP_BYTES + s->granule - 1) / s->granule * s->granule;
+    rc = aar_shared_alloc(2u * s->granule + (AMB_REQ_BYTES > s->granule ? AMB_REQ_BYTES : s->granule) + tap,
                           s->granule, 0, &s->ctl);
     if (rc != AAR_OK)
         return rc;
@@ -92,6 +104,154 @@ int svc_init(svc *s, const svc_ops *ops)
     return 0;
 }
 
+/* ---- the audio-group route ------------------------------------------------------------ */
+
+static void audio_close(svc *s)
+{
+    if (s->aud_open)
+        aar_audio_close();
+    s->aud_open = 0;
+    s->aud_track = 0;
+}
+
+static uint32_t audio_read_frame(svc *s)
+{
+    return __atomic_load_n(s->aud.read_frame, __ATOMIC_ACQUIRE);
+}
+
+static uint32_t audio_write_frame(svc *s)
+{
+    return __atomic_load_n(s->aud.write_frame, __ATOMIC_RELAXED); /* ours */
+}
+
+/* The write count follows what the output has played of this track. */
+static void audio_position(svc *s)
+{
+    uint32_t played = audio_read_frame(s) - s->aud_wf0;
+    uint32_t written = audio_write_frame(s) - s->aud_wf0;
+    uint32_t w;
+
+    if (played > 0x80000000u) /* still playing what came before */
+        played = 0;
+    if (played > written)
+        played = written;
+    w = s->aud_start + played * AMB_FRAME_BYTES;
+    if (w != s->w) {
+        s->w = w;
+        publish_count(s);
+    }
+}
+
+/* Starts this track's PCM at the current end of the audio ring. */
+static void audio_mark(svc *s)
+{
+    audio_position(s);
+    s->aud_wf0 = audio_write_frame(s);
+    s->aud_start = s->w;
+}
+
+/* Opens (or keeps) the stream at the track's rate. 0, or why not. */
+static int audio_take(svc *s, uint32_t rate)
+{
+    int rc;
+
+    if (rate != 22050u && rate != 44100u && rate != 48000u) {
+        audio_close(s);
+        return AMB_E_RATE;
+    }
+    if (s->aud_open && s->aud.rate == rate)
+        return 0;
+    audio_close(s);
+    memset(&s->aud, 0, sizeof s->aud);
+    rc = aar_audio_open(rate, 2, &s->aud);
+    if (rc != AAR_OK)
+        return rc;
+    s->aud_open = 1;
+    if (s->aud.rate != rate || s->aud.channels != 2 || !s->aud.frames ||
+        (s->aud.frames & (s->aud.frames - 1))) {
+        audio_close(s);
+        return AMB_E_RATE;
+    }
+    return 0;
+}
+
+/* The newest frames sent, for the client's meters and spectrum. */
+static void tap_update(svc *s, const int16_t *src, uint32_t frames)
+{
+    uint8_t *tap = (uint8_t *)s->ctl.ptr + AMB_CTL_TAP(s->granule);
+    volatile uint32_t *seq = (volatile uint32_t *)(tap + AMB_TAP_SEQ);
+    uint32_t i, n = frames > AMB_TAP_FRAMES ? AMB_TAP_FRAMES : frames;
+    uint32_t pl = 0, pr = 0;
+    uint8_t *pcm = tap + AMB_TAP_PCM;
+
+    src += 2u * (frames - n);
+    s->tap_seq++;
+    __atomic_store_n(seq, amb_be32(s->tap_seq), __ATOMIC_RELEASE); /* odd: writing */
+    aar_publish((const void *)seq, 4);
+    for (i = 0; i < n; i++) {
+        int32_t l = src[2 * i], r = src[2 * i + 1];
+        uint32_t al = (uint32_t)(l < 0 ? -l : l), ar = (uint32_t)(r < 0 ? -r : r);
+        if (al > pl) pl = al;
+        if (ar > pr) pr = ar;
+        pcm[4 * i] = (uint8_t)((uint16_t)l >> 8);
+        pcm[4 * i + 1] = (uint8_t)l;
+        pcm[4 * i + 2] = (uint8_t)((uint16_t)r >> 8);
+        pcm[4 * i + 3] = (uint8_t)r;
+    }
+    if (pl > 32767u) pl = 32767u;
+    if (pr > 32767u) pr = 32767u;
+    *(volatile uint32_t *)(tap + AMB_TAP_PEAKS) = amb_be32(pl << 16 | pr);
+    *(volatile uint32_t *)(tap + AMB_TAP_COUNT) = amb_be32(n);
+    aar_publish(tap + AMB_TAP_PEAKS, AMB_TAP_PCM - AMB_TAP_PEAKS + n * AMB_FRAME_BYTES);
+    s->tap_seq++;
+    __atomic_store_n(seq, amb_be32(s->tap_seq), __ATOMIC_RELEASE); /* even: done */
+    aar_publish((const void *)seq, 4);
+}
+
+/* Copies held frames into the audio ring, S16LE, keeping at most about 0.2 s
+ * queued. */
+static void fill_audio(svc *s)
+{
+    uint32_t rf = audio_read_frame(s), wf = audio_write_frame(s);
+    uint32_t ahead = s->aud.rate * AMB_AUDIO_AHEAD_MS / 1000u, queued = wf - rf;
+    uint32_t mask = s->aud.frames - 1, room, n, i, vol = s->volume;
+    uint32_t left = s->held_frames - s->held_done;
+    const int16_t *src;
+    int16_t *dst = s->aud.samples;
+
+    if (ahead > s->aud.frames / 2)
+        ahead = s->aud.frames / 2;
+    room = queued >= ahead ? 0 : ahead - queued;
+    n = room < left ? room : left;
+    if (!n)
+        return;
+    src = s->held + 2u * s->held_done;
+    for (i = 0; i < n; i++) {
+        uint32_t at = ((wf + i) & mask) * 2u;
+        int32_t l = src[2 * i], r = src[2 * i + 1];
+        if (vol != 65536u) {
+            l = (int32_t)(((int64_t)l * vol) >> 16);
+            r = (int32_t)(((int64_t)r * vol) >> 16);
+        }
+        dst[at] = (int16_t)l;      /* S16LE: the ARM's own order */
+        dst[at + 1] = (int16_t)r;
+    }
+    __atomic_store_n(s->aud.write_frame, wf + n, __ATOMIC_RELEASE);
+    if (vol == 65536u) {
+        tap_update(s, src, n);
+    } else {
+        /* the tap shows what is heard */
+        int16_t tmp[2 * AMB_TAP_FRAMES];
+        uint32_t k = n > AMB_TAP_FRAMES ? AMB_TAP_FRAMES : n, b = n - k;
+        for (i = 0; i < 2 * k; i++)
+            tmp[i] = (int16_t)(((int64_t)src[2 * b + i] * vol) >> 16);
+        tap_update(s, tmp, k);
+    }
+    s->held_done += n;
+}
+
+/* ---- tracks --------------------------------------------------------------------------- */
+
 static void end_track(svc *s)
 {
     if (s->track) {
@@ -102,16 +262,20 @@ static void end_track(svc *s)
     s->held = 0;
     s->held_frames = s->held_done = 0;
     s->ended = 0;
+    s->aud_track = 0;
 }
 
 static void do_open(svc *s, const uint32_t *m)
 {
     char path[AMB_REQ_BYTES];
-    uint32_t len = m[1], reached = 0;
+    uint32_t len = m[1], reached = 0, route = AMB_ROUTE_RING, why = 0;
     const uint8_t *req = (const uint8_t *)s->ctl.ptr + AMB_CTL_REQ(s->granule);
     int rc;
 
+    if (s->aud_open)
+        audio_position(s);
     end_track(s);
+    s->paused = 0;
     if (len >= AMB_REQ_BYTES) {
         send(s, AMB_A_OPENED, (uint32_t)AAR_E_INVAL, 0, 0, 0, 0, 0, s->w);
         return;
@@ -131,10 +295,22 @@ static void do_open(svc *s, const uint32_t *m)
         send(s, AMB_A_OPENED, (uint32_t)rc, 0, 0, 0, 0, 0, s->w);
         return;
     }
+    if (m[3] & AMB_OPEN_AUDIO) {
+        rc = audio_take(s, s->track->rate);
+        if (rc == 0) {
+            s->aud_track = 1;
+            audio_mark(s);
+            route = AMB_ROUTE_AUDIO;
+        } else {
+            why = (uint32_t)(-rc) & 0xffu;
+        }
+    } else {
+        audio_close(s);
+    }
     if (m[2])
         track_seek(s->track, m[2], &reached);
     send(s, AMB_A_OPENED, 0, s->track->rate, s->track->channels, s->track->duration_ms,
-         s->track->bitrate, s->track->codec, s->w);
+         s->track->bitrate, s->track->codec | route << 8 | why << 16, s->w);
 }
 
 static void do_seek(svc *s, const uint32_t *m)
@@ -150,6 +326,8 @@ static void do_seek(svc *s, const uint32_t *m)
     s->held_frames = s->held_done = 0;
     s->ended = 0;
     rc = track_seek(s->track, m[1], &reached);
+    if (s->aud_track)
+        audio_mark(s); /* what is queued still plays (at most about 0.2 s) */
     send(s, AMB_A_SEEKED, (uint32_t)rc, reached, 0, 0, 0, 0, s->w);
 }
 
@@ -163,19 +341,39 @@ static int do_message(svc *s, const uint32_t *m)
         do_seek(s, m);
         break;
     case AMB_C_CLOSE:
+        if (s->aud_track)
+            audio_position(s);
         end_track(s);
+        audio_close(s);
         send(s, AMB_A_CLOSED, 0, 0, 0, 0, 0, 0, s->w);
         break;
     case AMB_C_QUIT:
         end_track(s);
+        audio_close(s);
         return 1;
+    case AMB_C_PAUSE:
+        s->paused = m[1] != 0;
+        break;
+    case AMB_C_VOLUME:
+        s->volume = m[1] > 65536u ? 65536u : m[1];
+        break;
     case AMB_C_STATS: {
         aar_heap_info hi;
+        aar_audio_stats as;
+        uint32_t under = 0;
         memset(&hi, 0, sizeof hi);
         aar_get_heap_info(&hi);
+        if (s->aud_open) {
+            memset(&as, 0, sizeof as);
+            as.size = sizeof as;
+            if (aar_audio_get_stats(&as) == AAR_OK)
+                under = as.underruns;
+        }
         send(s, AMB_A_STATS, s->frames_decoded, (uint32_t)(s->decode_us / 1000u),
              s->track && s->track->rate ? (uint32_t)(s->audio_frames * 1000u / s->track->rate) : 0,
-             s->w - read_count(s), (uint32_t)(hi.committed >> 10), 0, 0);
+             s->aud_track ? (audio_write_frame(s) - audio_read_frame(s)) * AMB_FRAME_BYTES
+                          : s->w - read_count(s),
+             (uint32_t)(hi.committed >> 10), under, 0);
         break;
     }
     default:
@@ -219,6 +417,16 @@ static void fill_ring(svc *s)
     publish_count(s);
 }
 
+static void fill(svc *s)
+{
+    if (s->aud_track) {
+        if (!s->paused)
+            fill_audio(s);
+    } else {
+        fill_ring(s);
+    }
+}
+
 int svc_step(svc *s, uint32_t *idle_us)
 {
     uint32_t m[8];
@@ -230,13 +438,19 @@ int svc_step(svc *s, uint32_t *idle_us)
             return 1;
 
     *idle_us = 100000u; /* nothing playing: wait for a message */
-    if (!s->track || s->ended)
+    if (s->aud_track)
+        audio_position(s);
+    if (!s->track || s->ended) {
+        if (s->aud_track && s->w != s->aud_start +
+                (audio_write_frame(s) - s->aud_wf0) * AMB_FRAME_BYTES)
+            *idle_us = 10000u; /* the end is still playing: follow it */
         return 0;
+    }
 
     if (s->held_done < s->held_frames) {
-        fill_ring(s);
+        fill(s);
         if (s->held_done < s->held_frames) {
-            *idle_us = 5000u; /* the ring is full: the client is behind */
+            *idle_us = s->aud_track ? 10000u : 5000u; /* full: the output or client is behind */
             return 0;
         }
     }
@@ -248,8 +462,12 @@ int svc_step(svc *s, uint32_t *idle_us)
         int rc = track_decode(s->track, &pcm, &frames);
         s->decode_us += aar_time_us() - t0;
         if (rc) {
-            send(s, AMB_A_END, rc > 0 ? 0 : (uint32_t)rc, s->w, 0, 0, 0, 0, 0);
+            uint32_t final = s->w;
+            if (s->aud_track)
+                final = s->aud_start + (audio_write_frame(s) - s->aud_wf0) * AMB_FRAME_BYTES;
+            send(s, AMB_A_END, rc > 0 ? 0 : (uint32_t)rc, final, 0, 0, 0, 0, 0);
             s->ended = 1;
+            *idle_us = s->aud_track ? 10000u : 100000u;
             return 0;
         }
         s->frames_decoded++;
@@ -257,7 +475,7 @@ int svc_step(svc *s, uint32_t *idle_us)
         s->held = pcm;
         s->held_frames = frames;
         s->held_done = 0;
-        fill_ring(s);
+        fill(s);
     }
     *idle_us = 0;
     return 0;
@@ -266,6 +484,7 @@ int svc_step(svc *s, uint32_t *idle_us)
 void svc_free(svc *s)
 {
     end_track(s);
+    audio_close(s);
     if (s->ring.ptr)
         aar_shared_free(s->ring.ptr);
     if (s->ctl.ptr)

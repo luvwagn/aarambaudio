@@ -32,6 +32,8 @@ PAN="pan=5.1|FL=c0|FR=c1|FC=0.5*c0+0.5*c1|LFE=0.1*c0|BL=c0|BR=c1"
 [ -f lc44np.m4a ]     || $FF -i src44.wav -c:a aac -aac_pns 0 -b:a 128k lc44np.m4a
 [ -f lc48np.aac ]     || $FF -i src44.wav -ar 48000 -c:a aac -aac_pns 0 -b:a 160k -f adts lc48np.aac
 [ -f mc51np.m4a ]     || $FF -i src44.wav -af "$PAN" -ar 48000 -c:a aac -aac_pns 0 -b:a 320k mc51np.m4a
+# 32 kHz: a rate AAR's audio group does not offer (the fallback test)
+[ -f lc32.m4a ]       || $FF -i src44.wav -ar 32000 -c:a aac -aac_pns 0 -b:a 96k lc32.m4a
 
 run() { "$H/$1" --headless --root . -- "$@" 2>&1 | grep -v '^aar-host:' || true; }
 
@@ -56,6 +58,34 @@ for f in lc44np.m4a lc48np.aac mc51np.m4a lc22m.m4a; do
         echo "FAIL"; printf '%s\n' "$out"; fail=1
     fi
 done
+
+echo "== audio-group route (protocol 2): what the output played must equal the decode"
+for f in lc44np.m4a lc48np.aac mc51np.m4a lc22m.m4a; do
+    b=${f%.*}
+    printf '%-16s ' "$f"
+    out=$("$H/svc_test" --headless --audio-null --audio-dump "aud_$b.raw" --root . -- \
+          "$f" "raw_$b.raw" 0 audio 2>&1 || true)
+    if printf '%s\n' "$out" | grep -q '^PASS' &&
+       python3 -c "
+import sys
+from array import array
+d = array('h'); d.frombytes(open('aud_$b.raw', 'rb').read())
+r = array('h'); r.frombytes(open('raw_$b.raw', 'rb').read())
+if sys.byteorder == 'little': r.byteswap()
+else: d.byteswap()
+sys.exit(0 if d == r else 1)"; then
+        echo "played == decode ($(($(wc -c < "aud_$b.raw") / 4)) frames)"
+    else
+        echo "FAIL"; printf '%s\n' "$out"; fail=1
+    fi
+done
+printf '%-16s ' "pause/volume/seek"
+out=$("$H/svc_test" --headless --audio-null --root . -- lc44np.m4a raw_lc44np.raw 9000 audioctl 2>&1 || true)
+if printf '%s\n' "$out" | grep -q '^PASS'; then echo "ok"; else echo "FAIL"; printf '%s\n' "$out"; fail=1; fi
+printf '%-16s ' "fallback (32 kHz)"
+"$H/ambaudio" --headless --root . -- lc32.m4a raw_lc32.raw >/dev/null 2>&1
+out=$("$H/svc_test" --headless --root . -- lc32.m4a raw_lc32.raw 9000 fallback 2>&1 || true)
+if printf '%s\n' "$out" | grep -q '^PASS'; then echo "ring route, as it should"; else echo "FAIL"; printf '%s\n' "$out"; fail=1; fi
 
 echo "== broken and foreign files must fail cleanly"
 head -c 100000 lc44s_fast.m4a > cut.m4a
