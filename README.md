@@ -1,6 +1,8 @@
-# ambaudio
+# aarambaudio: ambaudio
 
-An [AAR](https://github.com/BlitterStudio/aar) app that decodes sound the
+[![CI](https://github.com/luvwagn/aarambaudio/actions/workflows/ci.yml/badge.svg)](https://github.com/luvwagn/aarambaudio/actions/workflows/ci.yml)
+
+`ambaudio.elf` is an [AAR](https://github.com/BlitterStudio/aar) app that decodes sound the
 ZZ9000's firmware does not, for [Ambiance](https://github.com/luvwagn/Ambiance).
 The 68k only opens files and plays the decoded PCM; the decoding runs on the
 card's Cortex-A9.
@@ -28,14 +30,26 @@ downmixed by FAAD2.
 ## Building
 
 Needs a checkout of BlitterStudio/aar (`AAR_SDK`, API 0.6) and its PIC newlib
-(`AAR_SYSROOT_A32`). The SDK's Docker image has both. Without it, on Ubuntu
-24.04:
+(`AAR_SYSROOT_A32`). AAR's Docker image has both (Arm GNU Toolchain 15.3.rel2,
+newlib 4.6). CI builds that image from AAR's `docker/Dockerfile` at the commit
+the ZZ9000 firmware pins, builds the app in it, and keeps `ambaudio.elf` and
+`ambaudio-fast.elf` as artifacts; it also runs the PC tests and builds the 68k
+client. Locally, with Docker:
+
+```sh
+git clone https://github.com/BlitterStudio/aar.git && git -C aar checkout 85472976566d
+docker build -f aar/docker/Dockerfile -t aar-sdk aar
+docker run --rm -v "$PWD:/src" -w /src aar-sdk make
+```
+
+Without Docker, on Ubuntu 24.04 (GCC 13.2, newlib 4.4: the same results in the
+tests, but not the SDK's toolchain):
 
 ```sh
 sudo apt-get install gcc-arm-none-eabi newlib-source
 AAR_SYSROOT_A32=/opt/aar-sysroot-a32 sh tools/build-sysroot.sh   # newlib 4.4, PIC
 make AAR_SDK=~/aar              # build/a32/ambaudio.elf, checked by aar-check
-make FAST=1 ...                 # the same with -ffast-math (not bit-exact)
+make FAST=1 BUILD=build/a32fast # the same with -ffast-math (not bit-exact)
 make client AAR_SDK=~/aar       # build/m68k/AmbAudioTest (m68k-amigaos-gcc)
 ```
 
@@ -60,7 +74,13 @@ make test AAR_SDK=~/aar
 
 The A32 code was also run under `qemu-arm` (`tests/qemu`, a stand-in for the AAR
 file calls). It is bit-exact with the PC without `-ffast-math`. With it, 688 of
-1.77 million samples are off by 1.
+1.77 million samples are off by 1 (about -96 dB: inaudible).
+
+What `-ffast-math` changes in the A32 code (GCC 13.2, `-O2`): NEON vector
+arithmetic appears in only three functions, all HE-AAC (`sbr_qmf_analysis_32`,
+`sbr_qmf_synthesis_32`, `ps_decode`), plus some reordered arithmetic and four
+fewer divides elsewhere. The AAC-LC path is essentially unchanged, so little
+gain is expected there; the card's timings of both builds will tell.
 
 Notes:
 - **AAC streams with PNS** (noise substitution) differ after a seek from a straight decode, because PNS fills bands from a random generator. That is expected; the seek tests use files without PNS.
