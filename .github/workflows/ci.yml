@@ -77,6 +77,17 @@ jobs:
       - name: git (for the AAR checkout)
         run: command -v git || { apt-get update -q && apt-get install -y -q git; }
       - uses: actions/checkout@v4
+      - name: GCC 16.2-rc28 (AmigaPorts' m68k-amigaos-gcc), ahead of the image's
+        shell: bash
+        run: |
+          set -euo pipefail
+          url=https://github.com/AmigaPorts/m68k-amigaos-gcc/releases/download/v16.2-rc28/m68k-amigaos-gcc-16.2-rc28-x86_64-linux.tar.xz
+          curl -fsSL -o /tmp/gcc.tar.xz "$url"
+          echo "2aebb27d4f31ce25b6cbbc2dd82a1184b69898cfa18ea1bce807bd7e352003ea  /tmp/gcc.tar.xz" | sha256sum -c -
+          mkdir -p /opt/gcc-rc28 && tar xJf /tmp/gcc.tar.xz -C /opt/gcc-rc28 --strip-components=1
+          rm /tmp/gcc.tar.xz
+          echo /opt/gcc-rc28/bin >> "$GITHUB_PATH"
+          /opt/gcc-rc28/bin/m68k-amigaos-gcc --version | head -1
       - name: AAR at the firmware's commit
         run: |
           git config --global --add safe.directory '*'
