@@ -59,7 +59,8 @@ for f in lc44np.m4a lc48np.aac mc51np.m4a lc22m.m4a; do
     fi
 done
 
-echo "== audio-group route (protocol 2): what the output played must equal the decode"
+echo "== audio-group route (protocols 2, 4): what the output played must equal the decode,"
+echo "   and the history's frames before R the track's at the played count"
 for f in lc44np.m4a lc48np.aac mc51np.m4a lc22m.m4a; do
     b=${f%.*}
     printf '%-16s ' "$f"
@@ -74,7 +75,7 @@ r = array('h'); r.frombytes(open('raw_$b.raw', 'rb').read())
 if sys.byteorder == 'little': r.byteswap()
 else: d.byteswap()
 sys.exit(0 if d == r else 1)"; then
-        echo "played == decode ($(($(wc -c < "aud_$b.raw") / 4)) frames)"
+        echo "played == decode ($(($(wc -c < "aud_$b.raw") / 4)) frames); $(printf '%s\n' "$out" | grep -o 'history: [0-9]* checks') ok"
     else
         echo "FAIL"; printf '%s\n' "$out"; fail=1
     fi

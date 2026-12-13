@@ -7,7 +7,7 @@ ZZ9000's firmware does not, for [Ambiance](https://github.com/luvwagn/Ambiance).
 The 68k only opens files and plays the decoded PCM; the decoding runs on the
 card's Cortex-A9.
 
-Status: **prototype 0.3** (13 Dec 2026). AAC only. Tested on the PC (AAR's SDL
+Status: **prototype 0.4** (13 Dec 2026). AAC only. Tested on the PC (AAR's SDL
 host runner) and under QEMU; not yet run on a real ZZ9000. Built against AAR
 `c89a1f4`, the commit ZZ9000 firmware v3.0.0-rc2 pins (AAR API 0.6).
 
@@ -31,7 +31,8 @@ downmixed by FAAD2), unless the client asks for another format on the ring
     - It is taken only when the runtime grants the track's own rate: 22050, 44100 or 48000 Hz. Firmware master from `573ef07` grants all three; older AAR firmware grants 22050 Hz only. Otherwise the track uses the ring, and `OPENED` says which route and why.
     - The progress word then counts bytes *played*, so the client's position arithmetic is unchanged.
     - About 0.2 s is kept queued. `PAUSE` and `VOLUME` act on this route only; the client does its own on the ring.
-    - A tap in the control block holds the newest 512 frames and their peaks, for the client's meters and spectrum.
+    - A tap in the control block holds the newest 512 frames and their peaks, for the client's meters.
+    - **The history** (protocol 4) holds the last 16,384 frames sent, with their positions and the position playing now (`AMB_HIST_R`). The tap is up to 0.2 s ahead of what is heard. From the history a client takes the frames playing now, so a spectrum, a scope or a visual plug-in is in time with the sound. Only those frames cross the bus: 512 stereo frames 25 times a second is about 50 KB/s, against 176 KB/s for the sound itself. The frames are before `VOLUME`, as a client's own pictures are.
   - **The ring's format** (protocol 3): with `AMB_OPEN_FORMAT`, `OPEN` asks for the ring at the track's rate divided by 1, 2 or 4, mono or stereo, 8- or 16-bit. This is for a client playing through Paula: the ARM does the work, and the 68k only copies samples.
     - **Halving** uses a 127-tap half-band filter (`src/half.c`). It is flat to 0.45 of the new rate (within 0.0003 dB) and at least 88 dB down from 0.55 of it, so nothing folds back. 48 kHz becomes 24 kHz, 44.1 becomes 22.05; 4 halves twice.
     - Frame *k* of the ring is frame *k × divisor* of the track, so positions are the same arithmetic at the divided rate. The filter's tail is flushed at the end.
@@ -85,7 +86,8 @@ make test AAR_SDK=~/aar
 - **The audio-group route**, through the host runner's null output (`--audio-null --audio-dump`):
   - what the output played equals the straight decode, byte for byte, for 44.1 and 48 kHz, 5.1 and mono;
   - while paused the played count stands still; at `VOLUME 0` the tap's peaks are 0; a seek and the END count line up;
-  - a 32 kHz track falls back to the ring, with the rate as the reason.
+  - a 32 kHz track falls back to the ring, with the rate as the reason;
+  - the history: as the track plays, the 512 frames before `R` equal the track's 512 frames before the played count (60–130 checks a track), `R` keeps step with that count, and `R` never goes backwards (also across the seek).
 - **The ring's format** (protocol 3):
   - `tests/host/half_test.c` checks the filter on its own. It gives exactly ceil(L/2) frames (ceil(ceil(L/2)/2) at 4), the same output whatever the input's pieces, an impulse at frame 2k centred on frame k, and unity gain at 0 Hz. Tones in the passband keep their level, with the error 94–98 dB down. Tones that would fold back are 88–121 dB down.
   - `svc_test ... format DIV FMT` reads the ring at /2 and /4, mono and 8-bit, to the end and across a seek. `tests/fmtcheck.py` compares the result with numpy's own filtering of the straight decode, using the taps read from `half.c`: within one step, about 99.8% exact. The seek's frames are found from the frame the seek reached, and run to the end.
@@ -116,7 +118,7 @@ AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a                       ; speed:
 AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a TO=RAM:song.raw       ; S16BE stereo to a file
 AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a PLAY                  ; through AHI
 AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a PLAY SEEK=60000 AFTER=5000
-AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a CARD                  ; on the ZZ9000AX, no 68k round trip
+AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a CARD                  ; on the ZZ9000AX, no 68k round trip; reads the history as pictures would
 AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a CARD VOLUME=50 PAUSEAT=5000 SEEK=60000 AFTER=10000
 AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a PLAY DIV=2 MONO BITS=8 ; Paula's format, made on the ARM
 aar-run ambaudio.elf Music:song.m4a                                     ; decode speed only

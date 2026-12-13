@@ -42,6 +42,8 @@ typedef struct svc {
     int        paused;
     uint32_t   volume;       /* 0..65536 */
     uint32_t   tap_seq;
+    uint32_t   hist_off;     /* history position = hist_off + the audio ring's frame */
+    uint32_t   hist_w;       /* the history's W (version 4) */
     /* the ring's format (protocol version 3) */
     uint32_t   div;          /* 1, 2 or 4 */
     uint32_t   fmt;          /* AMB_FMT_* */
