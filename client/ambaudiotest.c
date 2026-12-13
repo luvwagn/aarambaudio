@@ -56,7 +56,7 @@ struct GfxBase *GfxBase;
 struct IntuitionBase *IntuitionBase;
 struct Device *TimerBase;
 
-static const char version[] = "$VER: AmbAudioTest 0.3 (13.12.2026)";
+static const char version[] __attribute__((used)) = "$VER: AmbAudioTest 0.3 (13.12.2026)";
 
 #define TEMPLATE "APP/A,FILE/A,TO/K,SEEK/K/N,AFTER/K/N,PLAY/S,UNIT/K/N,CARD/S,VOLUME/K/N,PAUSEAT/K/N," \
                  "DIV/K/N,MONO/S,BITS/K/N"
