@@ -7,15 +7,17 @@ ZZ9000's firmware does not, for [Ambiance](https://github.com/luvwagn/Ambiance).
 The 68k only opens files and plays the decoded PCM; the decoding runs on the
 card's Cortex-A9.
 
-Status: **prototype 0.2** (29 Nov 2026). AAC only. Tested on the PC (AAR's SDL
-host runner) and under QEMU; not yet run on a real ZZ9000.
+Status: **prototype 0.3** (13 Dec 2026). AAC only. Tested on the PC (AAR's SDL
+host runner) and under QEMU; not yet run on a real ZZ9000. Built against AAR
+`c89a1f4`, the commit ZZ9000 firmware v3.0.0-rc2 pins (AAR API 0.6).
 
 | Codec | Containers | Decoder |
 |---|---|---|
 | AAC-LC, HE-AAC v1/v2 | MP4/M4A (moov before or after mdat), ADTS (.aac) | FAAD2 2.11.2 |
 
-Output is always stereo S16BE at the source's rate: mono is doubled, 5.1 is
-downmixed by FAAD2.
+Output is stereo S16BE at the source's rate (mono is doubled, 5.1 is
+downmixed by FAAD2), unless the client asks for another format on the ring
+(protocol 3, below).
 
 ## Two modes
 
@@ -30,6 +32,11 @@ downmixed by FAAD2.
     - The progress word then counts bytes *played*, so the client's position arithmetic is unchanged.
     - About 0.2 s is kept queued. `PAUSE` and `VOLUME` act on this route only; the client does its own on the ring.
     - A tap in the control block holds the newest 512 frames and their peaks, for the client's meters and spectrum.
+  - **The ring's format** (protocol 3): with `AMB_OPEN_FORMAT`, `OPEN` asks for the ring at the track's rate divided by 1, 2 or 4, mono or stereo, 8- or 16-bit. This is for a client playing through Paula: the ARM does the work, and the 68k only copies samples.
+    - **Halving** uses a 127-tap half-band filter (`src/half.c`). It is flat to 0.45 of the new rate (within 0.0003 dB) and at least 88 dB down from 0.55 of it, so nothing folds back. 48 kHz becomes 24 kHz, 44.1 becomes 22.05; 4 halves twice.
+    - Frame *k* of the ring is frame *k × divisor* of the track, so positions are the same arithmetic at the divided rate. The filter's tail is flushed at the end.
+    - **Mono** is (left + right) / 2. **8-bit** is the 16-bit sample shifted right by 8, as Ambiance makes Paula's 8 bits.
+    - On the audio-group route the format is ignored: the track plays at its own rate.
 - **Command line**: `ambaudio IN [OUT] [--wav]` decodes a whole file and prints how fast. Without OUT it only times the decoding, so on the card, with `aar-run`, it is a benchmark.
 
 ## Building
@@ -64,7 +71,7 @@ here. Firmware 2.9.1 (the last release) has no AAR.
 ## Tests (on the PC)
 
 ```sh
-sudo apt-get install cmake libsdl2-dev ffmpeg faad python3
+sudo apt-get install cmake libsdl2-dev ffmpeg faad python3 python3-numpy
 make test AAR_SDK=~/aar
 ```
 
@@ -79,6 +86,10 @@ make test AAR_SDK=~/aar
   - what the output played equals the straight decode, byte for byte, for 44.1 and 48 kHz, 5.1 and mono;
   - while paused the played count stands still; at `VOLUME 0` the tap's peaks are 0; a seek and the END count line up;
   - a 32 kHz track falls back to the ring, with the rate as the reason.
+- **The ring's format** (protocol 3):
+  - `tests/host/half_test.c` checks the filter on its own. It gives exactly ceil(L/2) frames (ceil(ceil(L/2)/2) at 4), the same output whatever the input's pieces, an impulse at frame 2k centred on frame k, and unity gain at 0 Hz. Tones in the passband keep their level, with the error 94–98 dB down. Tones that would fold back are 88–121 dB down.
+  - `svc_test ... format DIV FMT` reads the ring at /2 and /4, mono and 8-bit, to the end and across a seek. `tests/fmtcheck.py` compares the result with numpy's own filtering of the straight decode, using the taps read from `half.c`: within one step, about 99.8% exact. The seek's frames are found from the frame the seek reached, and run to the end.
+  - A divisor of 3 is refused.
 - **Broken and foreign files** fail with a status, not a crash.
 
 The A32 code was also run under `qemu-arm` (`tests/qemu`, a stand-in for the AAR
@@ -107,13 +118,14 @@ AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a PLAY                  ; throug
 AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a PLAY SEEK=60000 AFTER=5000
 AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a CARD                  ; on the ZZ9000AX, no 68k round trip
 AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a CARD VOLUME=50 PAUSEAT=5000 SEEK=60000 AFTER=10000
+AmbAudioTest APP=ambaudio.elf FILE=Music:song.m4a PLAY DIV=2 MONO BITS=8 ; Paula's format, made on the ARM
 aar-run ambaudio.elf Music:song.m4a                                     ; decode speed only
 ```
 
 AmbAudioTest prints:
 - the time from OPEN to the first PCM;
 - the 68k's read rate from the ring (KB/s);
-- the app's own ARM decode time, as a multiple of real time.
+- the app's own ARM decode time, as a multiple of real time (with DIV, the halving's time is included).
 
 ## Not done yet
 

@@ -13,7 +13,7 @@
 
 #include <stdint.h>
 
-#define AMB_PROTO_VERSION 2u
+#define AMB_PROTO_VERSION 3u
 
 /*
  * Overview
@@ -75,6 +75,27 @@
  *     client's meters and spectrum: a sequence word that changes with every
  *     update, the peaks, the frame count, then S16BE stereo frames. Read the
  *     sequence before and after copying; equal and even means consistent.
+ *
+ * The ring's format (version 3)
+ * -----------------------------
+ * With AMB_OPEN_FORMAT in OPEN's flags, OPEN's word 4 asks for the ring's
+ * rate as a divisor of the track's, and word 5 for its sample format:
+ *   - divisor 1, 2 or 4 (0 counts as 1). 2 halves the rate (48 kHz to 24,
+ *     44.1 to 22.05) through a half-band filter on the ARM: flat to 0.45 of
+ *     the new rate, at least 88 dB down from 0.55 of it, so nothing folds
+ *     back. 4 halves it twice. Frame k of the ring is frame k * divisor of the
+ *     track, so positions are the same arithmetic at the divided rate;
+ *   - AMB_FMT_MONO: one channel, (left + right) / 2;
+ *   - AMB_FMT_S8: signed 8-bit samples, the 16-bit ones shifted right by 8
+ *     (as Ambiance makes Paula's 8 bits).
+ * A frame is then AMB_FMT_FRAME_BYTES(word 5) bytes: 4 as before, 2 for mono
+ * or for 8-bit stereo, 1 for 8-bit mono. The ring size is a multiple of each.
+ * OPENED's word 2 is then the ring's rate, and word 3 holds the track's own
+ * channels (bits 0-7) and rate (bits 8-31). Without AMB_OPEN_FORMAT nothing
+ * changes from version 2. Any other divisor or format bit is AAR_E_INVAL.
+ * The format applies to the ring only: a track taking the audio route
+ * (AMB_OPEN_AUDIO granted) plays at its own rate, 16-bit stereo, as before,
+ * and OPENED's word 2 is that rate.
  */
 
 /* Shared layout */
@@ -96,7 +117,8 @@
 #define AMB_W_TYPE 0
 
 /* Client to app */
-#define AMB_C_OPEN   0x01u /* w1 path bytes (without NUL), w2 start ms, w3 flags (AMB_OPEN_*) */
+#define AMB_C_OPEN   0x01u /* w1 path bytes (without NUL), w2 start ms, w3 flags (AMB_OPEN_*),
+                              w4 divisor, w5 format (AMB_FMT_*): with AMB_OPEN_FORMAT */
 #define AMB_C_SEEK   0x02u /* w1 ms */
 #define AMB_C_CLOSE  0x03u /* end the track; answered with AMB_A_CLOSED */
 #define AMB_C_QUIT   0x04u /* the app exits */
@@ -104,12 +126,19 @@
 #define AMB_C_PAUSE  0x06u /* w1 1 pause, 0 resume (audio route; the ring route ignores it) */
 #define AMB_C_VOLUME 0x07u /* w1 0..65536, 65536 unity (audio route; the ring route ignores it) */
 
-#define AMB_OPEN_AUDIO 0x1u /* OPEN flag: play through AAR's audio group when it grants the rate */
+#define AMB_OPEN_AUDIO  0x1u /* OPEN flag: play through AAR's audio group when it grants the rate */
+#define AMB_OPEN_FORMAT 0x2u /* OPEN flag: words 4 and 5 set the ring's rate and format (version 3) */
+
+/* The ring's format (OPEN word 5, version 3) */
+#define AMB_FMT_MONO 0x1u   /* one channel: (left + right) / 2 */
+#define AMB_FMT_S8   0x2u   /* signed 8-bit samples */
+#define AMB_FMT_FRAME_BYTES(f) ((((f) & AMB_FMT_MONO) ? 1u : 2u) * (((f) & AMB_FMT_S8) ? 1u : 2u))
 
 /* App to client */
 #define AMB_A_HELLO  0x41u /* w1 proto, w2 ctl token, w3 ctl bytes, w4 granule G,
                               w5 ring token, w6 ring bytes, w7 codecs (AMB_CODEC bits) */
-#define AMB_A_OPENED 0x42u /* w1 status, w2 rate Hz, w3 source channels,
+#define AMB_A_OPENED 0x42u /* w1 status, w2 rate Hz (the ring's with AMB_OPEN_FORMAT),
+                              w3 source channels (with AMB_OPEN_FORMAT: | source rate << 8),
                               w4 duration ms (0 unknown), w5 bit rate (bit/s, 0 unknown),
                               w6 codec | route << 8 | (-audio status & 0xff) << 16
                               (AMB_OPENED_*), w7 start count */
@@ -129,6 +158,9 @@
 /* Why AMB_OPEN_AUDIO was not taken: 0 taken or not asked, else -(AAR_E_* or
  * AMB_E_*) & 0xff; AMB_E_RATE when the granted rate was not the track's. */
 #define AMB_OPENED_AUDIO_WHY(w6) (((w6) >> 16) & 0xffu)
+/* OPENED word 3 when AMB_OPEN_FORMAT was asked */
+#define AMB_OPENED_SRC_CHANNELS(w3) ((w3) & 0xffu)
+#define AMB_OPENED_SRC_RATE(w3)     ((w3) >> 8)
 
 /* Codec ids and HELLO's codec bits (1 << id) */
 #define AMB_CODEC_NONE 0u

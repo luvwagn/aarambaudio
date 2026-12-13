@@ -3,12 +3,19 @@
  * process (host runner only).
  *
  *   svc_test IN REF.raw SEEK_MS [ring|fallback|audio|audioctl]
+ *   svc_test IN REF.raw SEEK_MS format DIV FMT [noseek]
  *
  * ring (default) and fallback: as below; fallback asks for the audio-group
  * route with a track whose rate it cannot take and checks that the ring is
  * used. audio: the audio-group route to the end, no seek; run it with the
  * runner's --audio-null --audio-dump, and the dump must equal REF (as S16LE).
  * audioctl: the audio-group route with PAUSE, VOLUME 0 and a SEEK.
+ * Both ask for a ring format too (version 3), which the audio route ignores.
+ * format (protocol 3): the ring at the track's rate / DIV in format FMT
+ * (AMB_FMT_* bits); checks OPENED's words, the ring's counts and the frame
+ * alignment, and writes what came before and after the seek to fmt_before.raw
+ * and fmt_after.raw (and the reached ms to stdout) for tests/fmtcheck.py,
+ * which compares them with its own filtering of REF. noseek plays to the end.
  *
  * Plays IN through svc.c as Ambiance would: HELLO, OPEN, reading the PCM
  * ring in uneven chunks, one SEEK after 3 s of sound, then to the END. The
@@ -111,7 +118,9 @@ static int run_audio(svc *s, const char *in, uint32_t ref_len, uint32_t seek_ms,
 
     strcpy((char *)ctl + AMB_CTL_REQ(gran), in);
     {
-        uint32_t o[8] = { AMB_C_OPEN, (uint32_t)strlen(in), 0, AMB_OPEN_AUDIO, 0, 0, 0, 0 };
+        /* the ring's format asked too: the audio route must ignore it (version 3) */
+        uint32_t o[8] = { AMB_C_OPEN, (uint32_t)strlen(in), 0, AMB_OPEN_AUDIO | AMB_OPEN_FORMAT, 2,
+                          AMB_FMT_MONO | AMB_FMT_S8, 0, 0 };
         q_put(&to_app, o);
     }
     for (;;) {
@@ -254,6 +263,11 @@ int aar_main(int argc, char **argv)
     void *p;
     int opened = 0, seeking = 0, seeked = 0, ended = 0, i;
     const char *mode = argc > 4 ? argv[4] : "ring";
+    int fmt_mode = !strcmp(mode, "format");
+    uint32_t div = fmt_mode && argc > 5 ? (uint32_t)atoi(argv[5]) : 1u;
+    uint32_t fmt = fmt_mode && argc > 6 ? (uint32_t)atoi(argv[6]) : 0u;
+    int noseek = fmt_mode && argc > 7 && !strcmp(argv[7], "noseek");
+    uint32_t fb = AMB_FMT_FRAME_BYTES(fmt), src_rate = 0;
 
     if (argc < 4) {
         printf("usage: svc_test IN REF.raw SEEK_MS\n");
@@ -292,7 +306,8 @@ int aar_main(int argc, char **argv)
     strcpy((char *)ctl + AMB_CTL_REQ(gran), argv[1]);
     {
         uint32_t o[8] = { AMB_C_OPEN, (uint32_t)strlen(argv[1]), 0,
-                          !strcmp(mode, "fallback") ? AMB_OPEN_AUDIO : 0u, 0, 0, 0, 0 };
+                          !strcmp(mode, "fallback") ? AMB_OPEN_AUDIO : fmt_mode ? AMB_OPEN_FORMAT : 0u,
+                          div, fmt, 0, 0 };
         q_put(&to_app, o);
     }
 
@@ -312,6 +327,12 @@ int aar_main(int argc, char **argv)
                 printf("OPENED: %u Hz, %u ch, %u ms, %u bit/s, codec %u, route %u (why %u), start %u\n",
                        m[2], m[3], m[4], m[5], AMB_OPENED_CODEC(m[6]), AMB_OPENED_ROUTE(m[6]),
                        AMB_OPENED_AUDIO_WHY(m[6]), m[7]);
+                src_rate = AMB_OPENED_SRC_RATE(m[3]);
+                if (fmt_mode && (AMB_OPENED_SRC_RATE(m[3]) / div != m[2] || m[7] % fb)) {
+                    printf("FAIL: OPENED rate %u, source %u Hz / %u, start %u (frame %u bytes)\n",
+                           m[2], AMB_OPENED_SRC_RATE(m[3]), div, m[7], fb);
+                    return 1;
+                }
                 if (AMB_OPENED_ROUTE(m[6]) != AMB_ROUTE_RING ||
                     (!strcmp(mode, "fallback") && AMB_OPENED_AUDIO_WHY(m[6]) != (uint32_t)-AMB_E_RATE)) {
                     printf("FAIL: expected the ring route%s\n",
@@ -325,7 +346,7 @@ int aar_main(int argc, char **argv)
             case AMB_A_SEEKED:
                 reached = m[2];
                 printf("SEEKED: status %d, reached %u ms, start %u\n", (int)m[1], m[2], m[7]);
-                if (m[7] < r) {
+                if (m[7] < r || m[7] % fb) {
                     printf("FAIL: start before the read count\n");
                     return 1;
                 }
@@ -355,7 +376,11 @@ int aar_main(int argc, char **argv)
         }
         if (opened && !seeking) {
             /* Uneven reads: as a client woken at odd times would make. */
-            uint32_t want = ((iter * 7919u) % 40000u + 4u) & ~3u, n = w - r;
+            uint32_t want = ((iter * 7919u) % 40000u + 4u) / fb * fb, n = w - r;
+            if ((w - r) % fb && !ended) {
+                printf("FAIL: the write count is not on a frame (%u bytes)\n", w - r);
+                return 1;
+            }
             if (n > want)
                 n = want;
             if (ended && r + n > final)
@@ -371,7 +396,7 @@ int aar_main(int argc, char **argv)
             }
             r += n;
             set_r(r);
-            if (!seeked && rate && before >= 3u * rate * 4u) {
+            if (!seeked && !noseek && rate && before >= 3u * rate * fb) {
                 csend(AMB_C_SEEK, seek_ms, 0);
                 seeking = 1;
             }
@@ -381,6 +406,30 @@ int aar_main(int argc, char **argv)
             printf("FAIL: no end\n");
             return 1;
         }
+    }
+
+    if (fmt_mode) {
+        int fd = aar_file_open("fmt_before.raw", AAR_FILE_WRITE | AAR_FILE_CREATE | AAR_FILE_TRUNCATE);
+        uint32_t nw;
+        if (fd >= 0) {
+            aar_file_write(fd, before_buf, before, &nw);
+            aar_file_close(fd);
+        }
+        fd = aar_file_open("fmt_after.raw", AAR_FILE_WRITE | AAR_FILE_CREATE | AAR_FILE_TRUNCATE);
+        if (fd >= 0) {
+            aar_file_write(fd, after_buf, after_len, &nw);
+            aar_file_close(fd);
+        }
+        printf("REACHED %u\nSRCRATE %u\nRATE %u\nbefore %u bytes, after %u bytes\n", reached, src_rate, rate, before, after_len);
+        csend(AMB_C_CLOSE, 0, 0);
+        svc_step(&s, &idle);
+        if (q_get(&to_client, m) != 1 || m[0] != AMB_A_CLOSED) {
+            printf("FAIL: no CLOSED\n");
+            return 1;
+        }
+        svc_free(&s);
+        printf("PASS\n");
+        return 0;
     }
 
     /* Before the seek: a prefix of the reference. */

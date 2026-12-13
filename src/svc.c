@@ -9,6 +9,9 @@
  * "bytes played" on the second, so the client's position arithmetic is the
  * same for both.
  *
+ * The ring's format (version 3): the rate halved or quartered (half.c), mono,
+ * 8-bit; a frame is then AMB_FMT_FRAME_BYTES(fmt) bytes.
+ *
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Brian King
  */
@@ -263,6 +266,14 @@ static void end_track(svc *s)
     s->held_frames = s->held_done = 0;
     s->ended = 0;
     s->aud_track = 0;
+    s->flushed = 0;
+    s->end_rc = 0;
+}
+
+/* The ring's bytes a frame (always 4 on the audio route). */
+static uint32_t frame_bytes(svc *s)
+{
+    return s->aud_track ? AMB_FRAME_BYTES : AMB_FMT_FRAME_BYTES(s->fmt);
 }
 
 static void do_open(svc *s, const uint32_t *m)
@@ -276,9 +287,26 @@ static void do_open(svc *s, const uint32_t *m)
         audio_position(s);
     end_track(s);
     s->paused = 0;
-    if (len >= AMB_REQ_BYTES) {
+    s->div = 1;
+    s->fmt = 0;
+    if (m[3] & AMB_OPEN_FORMAT) {
+        s->div = m[4] ? m[4] : 1u;
+        s->fmt = m[5];
+    }
+    if (len >= AMB_REQ_BYTES || (s->div != 1u && s->div != 2u && s->div != 4u) ||
+        (s->fmt & ~(AMB_FMT_MONO | AMB_FMT_S8))) {
+        s->div = 1;
+        s->fmt = 0;
         send(s, AMB_A_OPENED, (uint32_t)AAR_E_INVAL, 0, 0, 0, 0, 0, s->w);
         return;
+    }
+    if (s->div > 1u && !s->conv) {
+        s->conv = (amb_conv *)malloc(sizeof *s->conv);
+        if (!s->conv) {
+            s->div = 1;
+            send(s, AMB_A_OPENED, (uint32_t)AAR_E_NOMEM, 0, 0, 0, 0, 0, s->w);
+            return;
+        }
     }
     aar_acquire(req, AMB_REQ_BYTES);
     memcpy(path, req, len);
@@ -307,10 +335,23 @@ static void do_open(svc *s, const uint32_t *m)
     } else {
         audio_close(s);
     }
+    if (route == AMB_ROUTE_AUDIO) {
+        s->div = 1;             /* the audio route: the track's own rate and format */
+        s->fmt = 0;
+    }
+    if (s->div > 1u)
+        conv_reset(s->conv, s->div);
+    /* the ring's first byte of this track starts a frame of its format */
+    if (route == AMB_ROUTE_RING && s->w % frame_bytes(s)) {
+        s->w += frame_bytes(s) - s->w % frame_bytes(s);
+        publish_count(s);
+    }
     if (m[2])
         track_seek(s->track, m[2], &reached);
-    send(s, AMB_A_OPENED, 0, s->track->rate, s->track->channels, s->track->duration_ms,
-         s->track->bitrate, s->track->codec | route << 8 | why << 16, s->w);
+    send(s, AMB_A_OPENED, 0, s->track->rate / s->div,
+         (m[3] & AMB_OPEN_FORMAT) ? (s->track->channels & 0xffu) | s->track->rate << 8
+                                  : s->track->channels,
+         s->track->duration_ms, s->track->bitrate, s->track->codec | route << 8 | why << 16, s->w);
 }
 
 static void do_seek(svc *s, const uint32_t *m)
@@ -325,7 +366,11 @@ static void do_seek(svc *s, const uint32_t *m)
     s->held = 0;
     s->held_frames = s->held_done = 0;
     s->ended = 0;
+    s->flushed = 0;
+    s->end_rc = 0;
     rc = track_seek(s->track, m[1], &reached);
+    if (s->div > 1u)
+        conv_reset(s->conv, s->div);
     if (s->aud_track)
         audio_mark(s); /* what is queued still plays (at most about 0.2 s) */
     send(s, AMB_A_SEEKED, (uint32_t)rc, reached, 0, 0, 0, 0, s->w);
@@ -382,13 +427,15 @@ static int do_message(svc *s, const uint32_t *m)
     return 0;
 }
 
-/* Copies held frames into the ring, as S16BE, as far as the client has room. */
+/* Copies held frames (S16 stereo) into the ring in its format, as far as the
+ * client has room. */
 static void fill_ring(svc *s)
 {
+    uint32_t fb = AMB_FMT_FRAME_BYTES(s->fmt), mono = s->fmt & AMB_FMT_MONO, s8 = s->fmt & AMB_FMT_S8;
     uint32_t used = s->w - read_count(s);
     uint32_t room = used >= SVC_RING_BYTES ? 0 : SVC_RING_BYTES - used;
-    uint32_t frames = room / AMB_FRAME_BYTES, left = s->held_frames - s->held_done;
-    uint32_t i, n, pos, first, bytes;
+    uint32_t frames = room / fb, left = s->held_frames - s->held_done;
+    uint32_t i, pos, at, first, bytes;
     uint8_t *ring = (uint8_t *)s->ring.ptr;
     const int16_t *src;
 
@@ -398,14 +445,30 @@ static void fill_ring(svc *s)
         return;
     src = s->held + 2u * s->held_done;
     pos = s->w & (SVC_RING_BYTES - 1);
-    n = frames * 2u;
-    for (i = 0; i < n; i++) {
-        uint16_t v = (uint16_t)src[i];
-        uint32_t at = (pos + 2u * i) & (SVC_RING_BYTES - 1);
-        ring[at] = (uint8_t)(v >> 8);
-        ring[at + 1] = (uint8_t)v;
+    at = pos;
+    for (i = 0; i < frames; i++) {
+        int32_t l = src[2u * i], r = src[2u * i + 1u];
+        if (mono)
+            l = (l + r) >> 1;   /* arithmetic: rounds toward minus infinity */
+        if (s8) {
+            ring[at] = (uint8_t)(l >> 8);
+            at = (at + 1u) & (SVC_RING_BYTES - 1);
+            if (!mono) {
+                ring[at] = (uint8_t)(r >> 8);
+                at = (at + 1u) & (SVC_RING_BYTES - 1);
+            }
+        } else {
+            ring[at] = (uint8_t)((uint16_t)l >> 8);
+            ring[at + 1u] = (uint8_t)l;
+            at = (at + 2u) & (SVC_RING_BYTES - 1);
+            if (!mono) {
+                ring[at] = (uint8_t)((uint16_t)r >> 8);
+                ring[at + 1u] = (uint8_t)r;
+                at = (at + 2u) & (SVC_RING_BYTES - 1);
+            }
+        }
     }
-    bytes = frames * AMB_FRAME_BYTES;
+    bytes = frames * fb;
     first = SVC_RING_BYTES - pos;
     if (first > bytes)
         first = bytes;
@@ -455,12 +518,33 @@ int svc_step(svc *s, uint32_t *idle_us)
         }
     }
 
+    if (s->flushed) {
+        /* the converter's tail is in the ring: now the end */
+        send(s, AMB_A_END, s->end_rc > 0 ? 0 : (uint32_t)s->end_rc, s->w, 0, 0, 0, 0, 0);
+        s->ended = 1;
+        return 0;
+    }
     {
         const int16_t *pcm = 0;
         uint32_t frames = 0;
         uint64_t t0 = aar_time_us();
         int rc = track_decode(s->track, &pcm, &frames);
+        if (!rc && frames && !s->aud_track && s->div > 1u) {
+            s->audio_frames += frames;      /* the track's own frames */
+            frames = conv_push(s->conv, pcm, frames, &pcm);
+            s->audio_frames -= frames;      /* (added back below) */
+        }
         s->decode_us += aar_time_us() - t0;
+        if (rc && !s->aud_track && s->div > 1u && !s->flushed) {
+            /* the filter still holds the last frames: out with them first */
+            s->flushed = 1;
+            s->end_rc = rc;
+            s->held_frames = conv_flush(s->conv, &s->held);
+            s->held_done = 0;
+            fill(s);
+            *idle_us = s->held_done < s->held_frames ? 5000u : 0;
+            return 0;
+        }
         if (rc) {
             uint32_t final = s->w;
             if (s->aud_track)
