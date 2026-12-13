@@ -2,7 +2,13 @@
  * ambaudio: the service protocol, with a simulated client in the same
  * process (host runner only).
  *
- *   svc_test IN REF.raw SEEK_MS
+ *   svc_test IN REF.raw SEEK_MS [ring|fallback|audio|audioctl]
+ *
+ * ring (default) and fallback: as below; fallback asks for the audio-group
+ * route with a track whose rate it cannot take and checks that the ring is
+ * used. audio: the audio-group route to the end, no seek; run it with the
+ * runner's --audio-null --audio-dump, and the dump must equal REF (as S16LE).
+ * audioctl: the audio-group route with PAUSE, VOLUME 0 and a SEEK.
  *
  * Plays IN through svc.c as Ambiance would: HELLO, OPEN, reading the PCM
  * ring in uneven chunks, one SEEK after 3 s of sound, then to the END. The
@@ -84,6 +90,161 @@ static uint8_t *load(const char *path, uint32_t *len)
     return p;
 }
 
+/* ---- the audio-group route ---------------------------------------------------------- */
+
+static int tap_read(uint32_t *peaks, uint32_t *seq_out)
+{
+    const uint8_t *tap = ctl + AMB_CTL_TAP(gran);
+    uint32_t a = amb_be32(*(volatile const uint32_t *)(tap + AMB_TAP_SEQ)), b;
+
+    *peaks = amb_be32(*(volatile const uint32_t *)(tap + AMB_TAP_PEAKS));
+    b = amb_be32(*(volatile const uint32_t *)(tap + AMB_TAP_SEQ));
+    *seq_out = a;
+    return a == b && !(a & 1);
+}
+
+static int run_audio(svc *s, const char *in, uint32_t ref_len, uint32_t seek_ms, int ctl_test)
+{
+    uint32_t m[8], idle, w, last_w = 0, start = 0, final = 0, rate = 0, iter = 0;
+    uint32_t paused_at = 0, still = 0, seq0 = 0, peaks = 0, seq = 0;
+    int opened = 0, ended = 0, stage = 0;
+
+    strcpy((char *)ctl + AMB_CTL_REQ(gran), in);
+    {
+        uint32_t o[8] = { AMB_C_OPEN, (uint32_t)strlen(in), 0, AMB_OPEN_AUDIO, 0, 0, 0, 0 };
+        q_put(&to_app, o);
+    }
+    for (;;) {
+        if (svc_step(s, &idle)) {
+            printf("FAIL: QUIT?\n");
+            return 1;
+        }
+        aar_yield(); /* the runner's null output plays what is queued */
+        while (q_get(&to_client, m) == 1) {
+            switch (m[0]) {
+            case AMB_A_OPENED:
+                if (m[1] || AMB_OPENED_ROUTE(m[6]) != AMB_ROUTE_AUDIO) {
+                    printf("FAIL: OPENED status %d, route %u, why %u\n", (int)m[1],
+                           AMB_OPENED_ROUTE(m[6]), AMB_OPENED_AUDIO_WHY(m[6]));
+                    return 1;
+                }
+                rate = m[2];
+                start = m[7];
+                opened = 1;
+                printf("OPENED: %u Hz on the audio route, start %u\n", rate, start);
+                break;
+            case AMB_A_SEEKED:
+                printf("SEEKED: status %d, reached %u ms, start %u\n", (int)m[1], m[2], m[7]);
+                stage = 5;
+                break;
+            case AMB_A_END:
+                final = m[2];
+                ended = 1;
+                printf("END: status %d, final %u\n", (int)m[1], final);
+                break;
+            default:
+                break;
+            }
+        }
+        w = get_w();
+        if (w - last_w > 0x80000000u) {
+            printf("FAIL: the played count went backwards\n");
+            return 1;
+        }
+        if (ended && w - final < 0x80000000u && w != final) {
+            printf("FAIL: played past END's final count\n");
+            return 1;
+        }
+        last_w = w;
+        if (ended && w == final)
+            break;
+        if (ctl_test && opened && rate) {
+            uint32_t played_ms = (uint32_t)((uint64_t)(w - start) / 4u * 1000u / rate);
+            if (stage == 0 && played_ms >= 3000) {
+                uint32_t o[8] = { AMB_C_PAUSE, 1, 0, 0, 0, 0, 0, 0 };
+                q_put(&to_app, o);
+                stage = 1;
+                still = 0;
+            } else if (stage == 1) {
+                /* After the queue (at most 0.2 s) has played, nothing moves. */
+                if (w == paused_at) {
+                    if (++still == 400) {
+                        uint32_t o[8] = { AMB_C_PAUSE, 0, 0, 0, 0, 0, 0, 0 };
+                        printf("paused: the played count stood at %u ms for 400 steps\n", played_ms);
+                        q_put(&to_app, o);
+                        o[0] = AMB_C_VOLUME;
+                        o[1] = 0;
+                        q_put(&to_app, o);
+                        tap_read(&peaks, &seq0);
+                        stage = 2;
+                    }
+                } else {
+                    paused_at = w;
+                    still = 0;
+                }
+            } else if (stage == 2) {
+                /* Two tap updates after VOLUME 0 must be silent. */
+                if (tap_read(&peaks, &seq) && seq - seq0 >= 6) {
+                    uint32_t o[8] = { AMB_C_VOLUME, 65536, 0, 0, 0, 0, 0, 0 };
+                    if (peaks != 0) {
+                        printf("FAIL: VOLUME 0, but the tap's peaks are 0x%08x\n", peaks);
+                        return 1;
+                    }
+                    printf("volume 0: the tap's peaks are 0\n");
+                    q_put(&to_app, o);
+                    seq0 = seq;
+                    stage = 3;
+                }
+            } else if (stage == 3) {
+                if (tap_read(&peaks, &seq) && seq - seq0 >= 6 && peaks) {
+                    uint32_t o[8] = { AMB_C_SEEK, seek_ms, 0, 0, 0, 0, 0, 0 };
+                    printf("volume back: peaks 0x%08x; seeking to %u ms\n", peaks, seek_ms);
+                    q_put(&to_app, o);
+                    stage = 4;
+                }
+            }
+        }
+        if (++iter > 50000000u) {
+            printf("FAIL: no end (stage %d)\n", stage);
+            return 1;
+        }
+    }
+    if (!ctl_test && final - start != ref_len) {
+        printf("FAIL: played %u bytes, the reference has %u\n", final - start, ref_len);
+        return 1;
+    }
+    if (ctl_test && stage != 5) {
+        printf("FAIL: stopped at stage %d\n", stage);
+        return 1;
+    }
+    {
+        uint32_t o[8] = { AMB_C_STATS, 0, 0, 0, 0, 0, 0, 0 };
+        q_put(&to_app, o);
+        svc_step(s, &idle);
+        if (q_get(&to_client, m) == 1 && m[0] == AMB_A_STATS)
+            printf("STATS: %u frames decoded, %u ms of sound, %u underruns\n", m[1], m[3], m[6]);
+    }
+    printf("played %u bytes on the audio route, to END's final count\n", final - start);
+    {
+        uint32_t o[8] = { AMB_C_CLOSE, 0, 0, 0, 0, 0, 0, 0 };
+        q_put(&to_app, o);
+        svc_step(s, &idle);
+        if (q_get(&to_client, m) != 1 || m[0] != AMB_A_CLOSED) {
+            printf("FAIL: no CLOSED\n");
+            return 1;
+        }
+        o[0] = AMB_C_QUIT;
+        q_put(&to_app, o);
+        if (svc_step(s, &idle) != 1) {
+            printf("FAIL: QUIT not taken\n");
+            return 1;
+        }
+    }
+    svc_free(s);
+    printf("PASS\n");
+    return 0;
+}
+
 int aar_main(int argc, char **argv)
 {
     static svc s;
@@ -92,6 +253,7 @@ int aar_main(int argc, char **argv)
     uint8_t *ref, *before_buf, *after_buf;
     void *p;
     int opened = 0, seeking = 0, seeked = 0, ended = 0, i;
+    const char *mode = argc > 4 ? argv[4] : "ring";
 
     if (argc < 4) {
         printf("usage: svc_test IN REF.raw SEEK_MS\n");
@@ -124,8 +286,15 @@ int aar_main(int argc, char **argv)
     ring = (uint8_t *)p;
     printf("HELLO: granule %u, ring %u bytes, codecs 0x%x\n", gran, ring_bytes, m[7]);
 
+    if (!strcmp(mode, "audio") || !strcmp(mode, "audioctl"))
+        return run_audio(&s, argv[1], ref_len, seek_ms, !strcmp(mode, "audioctl"));
+
     strcpy((char *)ctl + AMB_CTL_REQ(gran), argv[1]);
-    csend(AMB_C_OPEN, (uint32_t)strlen(argv[1]), 0);
+    {
+        uint32_t o[8] = { AMB_C_OPEN, (uint32_t)strlen(argv[1]), 0,
+                          !strcmp(mode, "fallback") ? AMB_OPEN_AUDIO : 0u, 0, 0, 0, 0 };
+        q_put(&to_app, o);
+    }
 
     while (!ended || r != final) {
         if (svc_step(&s, &idle)) {
@@ -140,8 +309,15 @@ int aar_main(int argc, char **argv)
                     return 1;
                 }
                 rate = m[2];
-                printf("OPENED: %u Hz, %u ch, %u ms, %u bit/s, codec %u, start %u\n",
-                       m[2], m[3], m[4], m[5], m[6], m[7]);
+                printf("OPENED: %u Hz, %u ch, %u ms, %u bit/s, codec %u, route %u (why %u), start %u\n",
+                       m[2], m[3], m[4], m[5], AMB_OPENED_CODEC(m[6]), AMB_OPENED_ROUTE(m[6]),
+                       AMB_OPENED_AUDIO_WHY(m[6]), m[7]);
+                if (AMB_OPENED_ROUTE(m[6]) != AMB_ROUTE_RING ||
+                    (!strcmp(mode, "fallback") && AMB_OPENED_AUDIO_WHY(m[6]) != (uint32_t)-AMB_E_RATE)) {
+                    printf("FAIL: expected the ring route%s\n",
+                           !strcmp(mode, "fallback") ? " (rate refused)" : "");
+                    return 1;
+                }
                 r = m[7];
                 set_r(r);
                 opened = 1;

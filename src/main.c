@@ -19,10 +19,10 @@
 #include "svc.h"
 #include "track.h"
 
-/* 1 MiB stack, 8 MiB heap at start; no groups needed. */
-AAR_NOTE(0, 8, 0, 0)
+/* 1 MiB stack, 8 MiB heap at start; the audio group is used when there. */
+AAR_NOTE(0, 8, 0, AAR_GROUP_AUDIO)
 
-#define AMB_VERSION "0.1"
+#define AMB_VERSION "0.2"
 
 /* ---- service mode ------------------------------------------------------------------ */
 

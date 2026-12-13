@@ -32,6 +32,15 @@ typedef struct svc {
     int        ended;        /* END sent for this track */
     const int16_t *held;     /* decoded frames not yet in the ring */
     uint32_t   held_frames, held_done;
+    /* the audio-group route (protocol version 2) */
+    int        aud_open;     /* aar_audio_open succeeded: the stream exists */
+    aar_audio  aud;
+    int        aud_track;    /* this track plays on it */
+    uint32_t   aud_wf0;      /* write_frame where this track's PCM starts */
+    uint32_t   aud_start;    /* the write count at that point */
+    int        paused;
+    uint32_t   volume;       /* 0..65536 */
+    uint32_t   tap_seq;
     /* statistics */
     uint32_t   frames_decoded;
     uint64_t   decode_us;
@@ -43,7 +52,8 @@ typedef struct svc {
 
 /* Allocates the shared blocks and sends HELLO. 0 or AAR_E_*. */
 int  svc_init(svc *s, const svc_ops *ops);
-/* One step: messages, then at most one decoded frame into the ring.
+/* One step: messages, then at most one decoded frame into the ring (or the
+ * audio group's ring).
  * Returns 1 after QUIT, else 0. *idle_us is how long the caller may wait for
  * a message before the next step (0: call again at once). */
 int  svc_step(svc *s, uint32_t *idle_us);
