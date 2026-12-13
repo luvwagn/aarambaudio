@@ -87,10 +87,13 @@ int svc_init(svc *s, const svc_ops *ops)
     s->granule = info.shared_granule ? info.shared_granule : 4096u;
     if (s->granule < 64)
         s->granule = 64;
-    /* write count, read count, request area, tap: each from its own granule */
-    tap = (AMB_TAP_BYTES + s->granule - 1) / s->granule * s->granule;
-    rc = aar_shared_alloc(2u * s->granule + (AMB_REQ_BYTES > s->granule ? AMB_REQ_BYTES : s->granule) + tap,
-                          s->granule, 0, &s->ctl);
+    /* write count, read count, request area, tap, history: each at its own
+     * multiple of the granule G (AMB_CTL_*), so G is at least the request
+     * area and the tap (the ZZ9000's 4 KiB already is) */
+    while (s->granule < AMB_TAP_BYTES || s->granule < AMB_REQ_BYTES)
+        s->granule *= 2u;   /* still a multiple of the runtime's granule */
+    tap = 4u * s->granule + (AMB_HIST_BYTES + s->granule - 1) / s->granule * s->granule;
+    rc = aar_shared_alloc(tap, s->granule, 0, &s->ctl);
     if (rc != AAR_OK)
         return rc;
     rc = aar_shared_alloc(SVC_RING_BYTES, s->granule, 0, &s->ring);
@@ -100,6 +103,8 @@ int svc_init(svc *s, const svc_ops *ops)
     }
     memset(s->ctl.ptr, 0, (size_t)s->ctl.bytes);
     memset(s->ring.ptr, 0, SVC_RING_BYTES);
+    *(volatile uint32_t *)((uint8_t *)s->ctl.ptr + AMB_CTL_HIST(s->granule) + AMB_HIST_SIZE) =
+        amb_be32(AMB_HIST_FRAMES);
     aar_publish(s->ctl.ptr, s->ctl.bytes);
     aar_publish(s->ring.ptr, SVC_RING_BYTES);
     send(s, AMB_A_HELLO, AMB_PROTO_VERSION, s->ctl.haddr, (uint32_t)s->ctl.bytes, s->granule,
@@ -127,6 +132,51 @@ static uint32_t audio_write_frame(svc *s)
     return __atomic_load_n(s->aud.write_frame, __ATOMIC_RELAXED); /* ours */
 }
 
+/* ---- the history (version 4) ---- */
+
+static uint8_t *hist_area(svc *s)
+{
+    return (uint8_t *)s->ctl.ptr + AMB_CTL_HIST(s->granule);
+}
+
+static void hist_word(svc *s, uint32_t off, uint32_t v)
+{
+    volatile uint32_t *p = (volatile uint32_t *)(hist_area(s) + off);
+
+    __atomic_store_n(p, amb_be32(v), __ATOMIC_RELEASE);
+    aar_publish((const void *)p, 4);
+}
+
+/* Keeps frames sent to the output (before VOLUME) with their positions. */
+static void hist_put(svc *s, const int16_t *src, uint32_t n)
+{
+    uint8_t *pcm = hist_area(s) + AMB_HIST_PCM;
+    uint32_t i, first = s->hist_w & (AMB_HIST_FRAMES - 1u), k;
+
+    if (n > AMB_HIST_FRAMES) {
+        src += 2u * (n - AMB_HIST_FRAMES);
+        s->hist_w += n - AMB_HIST_FRAMES;
+        first = s->hist_w & (AMB_HIST_FRAMES - 1u);
+        n = AMB_HIST_FRAMES;
+    }
+    for (i = 0; i < n; i++) {
+        uint8_t *f = pcm + ((first + i) & (AMB_HIST_FRAMES - 1u)) * AMB_FRAME_BYTES;
+        uint16_t l = (uint16_t)src[2u * i], r = (uint16_t)src[2u * i + 1u];
+        f[0] = (uint8_t)(l >> 8);
+        f[1] = (uint8_t)l;
+        f[2] = (uint8_t)(r >> 8);
+        f[3] = (uint8_t)r;
+    }
+    k = AMB_HIST_FRAMES - first;
+    if (k > n)
+        k = n;
+    aar_publish(pcm + first * AMB_FRAME_BYTES, k * AMB_FRAME_BYTES);
+    if (n > k)
+        aar_publish(pcm, (n - k) * AMB_FRAME_BYTES);
+    s->hist_w += n;
+    hist_word(s, AMB_HIST_W, s->hist_w);
+}
+
 /* The write count follows what the output has played of this track. */
 static void audio_position(svc *s)
 {
@@ -139,6 +189,9 @@ static void audio_position(svc *s)
     if (played > written)
         played = written;
     w = s->aud_start + played * AMB_FRAME_BYTES;
+    /* what plays now, in history positions: R before the write count, so a
+     * client that sees the new count sees this R or a later one */
+    hist_word(s, AMB_HIST_R, s->hist_off + audio_read_frame(s));
     if (w != s->w) {
         s->w = w;
         publish_count(s);
@@ -175,6 +228,10 @@ static int audio_take(svc *s, uint32_t rate)
         audio_close(s);
         return AMB_E_RATE;
     }
+    /* history positions go on from where the last stream's ended */
+    s->hist_off = s->hist_w - audio_write_frame(s);
+    hist_word(s, AMB_HIST_RATE, rate);
+    hist_word(s, AMB_HIST_R, s->hist_w);
     return 0;
 }
 
@@ -239,6 +296,7 @@ static void fill_audio(svc *s)
         dst[at] = (int16_t)l;      /* S16LE: the ARM's own order */
         dst[at + 1] = (int16_t)r;
     }
+    hist_put(s, src, n);        /* before the output may take them */
     __atomic_store_n(s->aud.write_frame, wf + n, __ATOMIC_RELEASE);
     if (vol == 65536u) {
         tap_update(s, src, n);

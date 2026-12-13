@@ -21,6 +21,10 @@
  *     or quartered (4) on the ARM, one channel, 8-bit samples, as Ambiance
  *     would ask for Paula. PLAY then hands AHI that format; TO writes it.
  *     Ignored by a track that takes CARD's route.
+ *   - CARD also reads the history (protocol 4), as Ambiance's pictures would:
+ *     the 512 frames playing now, about 25 times a second. It reports how far
+ *     the queue ran ahead of what was heard, the peaks of what was playing,
+ *     and how long a read takes.
  * SEEK asks for a seek once AFTER ms of sound (default 3000) has been read.
  * At the end it prints the times: wall clock, the 68k's reads of the card,
  * and the app's own decode time (its STATS).
@@ -56,7 +60,7 @@ struct GfxBase *GfxBase;
 struct IntuitionBase *IntuitionBase;
 struct Device *TimerBase;
 
-static const char version[] __attribute__((used)) = "$VER: AmbAudioTest 0.3 (13.12.2026)";
+static const char version[] __attribute__((used)) = "$VER: AmbAudioTest 0.4 (13.12.2026)";
 
 #define TEMPLATE "APP/A,FILE/A,TO/K,SEEK/K/N,AFTER/K/N,PLAY/S,UNIT/K/N,CARD/S,VOLUME/K/N,PAUSEAT/K/N," \
                  "DIV/K/N,MONO/S,BITS/K/N"
@@ -299,6 +303,8 @@ typedef struct client {
     int                 route;        /* AMB_ROUTE_* of this track */
     ULONG               start;        /* write count where the track starts */
     ULONG               taps, peak_l, peak_r, tap_seq;
+    ULONG               hreads, hretry, h_ahead_max, h_peak_l, h_peak_r;
+    unsigned long long  h_us, h_last;
     ULONG               final;
     LONG                status;
     int                 asked_format; /* OPEN carried AMB_OPEN_FORMAT */
@@ -467,6 +473,56 @@ static void follow_audio(client *c)
         if ((peaks & 0xffff) > c->peak_r)
             c->peak_r = peaks & 0xffff;
     }
+}
+
+/* Audio route: the 512 frames playing now, from the history (protocol 4), as a
+ * spectrum or a visual plug-in would take them; at most 25 times a second. */
+static void follow_history(client *c)
+{
+    const UBYTE *hist = (const UBYTE *)c->ctl.base + AMB_CTL_HIST(c->gran);
+    static UBYTE got[512 * AMB_FRAME_BYTES];
+    ULONG w, r, w2, i, n = 512, rate, ahead;
+    unsigned long long t0 = now_us();
+
+    if (t0 - c->h_last < 40000ULL)
+        return;
+    c->h_last = t0;
+    AARSharedAcquire(c->h, &c->ctl, AMB_CTL_HIST(c->gran), AMB_HIST_PCM);
+    w = *(volatile const ULONG *)(hist + AMB_HIST_W);
+    r = *(volatile const ULONG *)(hist + AMB_HIST_R);
+    rate = *(volatile const ULONG *)(hist + AMB_HIST_RATE);
+    if (r - n < w - AMB_HIST_FRAMES || w - r > AMB_HIST_FRAMES)
+        return;
+    {
+        /* in at most two pieces: the history is a ring */
+        ULONG at = (r - n) & (AMB_HIST_FRAMES - 1), k = AMB_HIST_FRAMES - at;
+        if (k > n)
+            k = n;
+        AARSharedAcquire(c->h, &c->ctl, AMB_CTL_HIST(c->gran) + AMB_HIST_PCM + at * AMB_FRAME_BYTES,
+                         k * AMB_FRAME_BYTES);
+        CopyMem((APTR)(hist + AMB_HIST_PCM + at * AMB_FRAME_BYTES), got, k * AMB_FRAME_BYTES);
+        if (n > k) {
+            AARSharedAcquire(c->h, &c->ctl, AMB_CTL_HIST(c->gran) + AMB_HIST_PCM, (n - k) * AMB_FRAME_BYTES);
+            CopyMem((APTR)(hist + AMB_HIST_PCM), got + k * AMB_FRAME_BYTES, (n - k) * AMB_FRAME_BYTES);
+        }
+    }
+    AARSharedAcquire(c->h, &c->ctl, AMB_CTL_HIST(c->gran) + AMB_HIST_W, 4);
+    w2 = *(volatile const ULONG *)(hist + AMB_HIST_W);
+    if (w2 - AMB_HIST_FRAMES > r - n && w2 - AMB_HIST_FRAMES - (r - n) < 0x80000000UL) {
+        c->hretry++;            /* overwritten while copying: the next one */
+        return;
+    }
+    ahead = rate ? (w - r) * 1000UL / rate : 0;
+    if (ahead > c->h_ahead_max)
+        c->h_ahead_max = ahead;
+    for (i = 0; i < n; i++) {
+        WORD l = (WORD)((got[4 * i] << 8) | got[4 * i + 1]), rr = (WORD)((got[4 * i + 2] << 8) | got[4 * i + 3]);
+        ULONG al = (ULONG)(l < 0 ? -l : l), ar = (ULONG)(rr < 0 ? -rr : rr);
+        if (al > c->h_peak_l) c->h_peak_l = al;
+        if (ar > c->h_peak_r) c->h_peak_r = ar;
+    }
+    c->hreads++;
+    c->h_us += now_us() - t0;
 }
 
 static int stack_ok(void)
@@ -642,6 +698,7 @@ int main(void)
                                                    1000ULL / c.rate) : 0;
                 if (c.route == AMB_ROUTE_AUDIO) {
                     follow_audio(&c);
+                    follow_history(&c);
                     if (!c.t_first && c.copied)
                         c.t_first = now_us();
                     if (pause_at && pause_state == 0 && played_ms >= pause_at) {
@@ -718,10 +775,16 @@ int main(void)
                    (unsigned long)c.st_heap_kib);
         if (play)
             printf("AHI: %lu bytes played\n", (unsigned long)a.played);
-        if (c.route == AMB_ROUTE_AUDIO)
+        if (c.route == AMB_ROUTE_AUDIO) {
             printf("card: %lu tap updates, peaks L %lu R %lu (of 32767), %lu underruns\n",
                    (unsigned long)c.taps, (unsigned long)c.peak_l, (unsigned long)c.peak_r,
                    (unsigned long)c.st_underruns);
+            printf("history: %lu reads of the 512 frames playing (%lu retried), %lu us a read; "
+                   "the queue ran at most %lu ms ahead; peaks L %lu R %lu\n",
+                   (unsigned long)c.hreads, (unsigned long)c.hretry,
+                   (unsigned long)(c.hreads ? c.h_us / c.hreads : 0), (unsigned long)c.h_ahead_max,
+                   (unsigned long)c.h_peak_l, (unsigned long)c.h_peak_r);
+        }
     }
     memset(&res, 0, sizeof res);
     res.size = sizeof res;

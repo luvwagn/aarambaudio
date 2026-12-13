@@ -22,7 +22,7 @@
 /* 1 MiB stack, 8 MiB heap at start; the audio group is used when there. */
 AAR_NOTE(0, 8, 0, AAR_GROUP_AUDIO)
 
-#define AMB_VERSION "0.3"
+#define AMB_VERSION "0.4"
 
 /* ---- service mode ------------------------------------------------------------------ */
 

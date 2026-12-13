@@ -11,6 +11,9 @@
  * runner's --audio-null --audio-dump, and the dump must equal REF (as S16LE).
  * audioctl: the audio-group route with PAUSE, VOLUME 0 and a SEEK.
  * Both ask for a ring format too (version 3), which the audio route ignores.
+ * audio also checks the history (version 4) as it goes: the 512 frames before
+ * R, the frame playing now, must equal the reference's 512 frames before the
+ * frame the played count is at, and R must keep step with that count.
  * format (protocol 3): the ring at the track's rate / DIV in format FMT
  * (AMB_FMT_* bits); checks OPENED's words, the ring's counts and the frame
  * alignment, and writes what came before and after the seek to fmt_before.raw
@@ -65,6 +68,7 @@ static const svc_ops ops = { app_send, app_poll };
 /* ---- the simulated client ------------------------------------------------------------ */
 
 static uint8_t *ctl, *ring;
+static const uint8_t *ref_pcm;   /* the reference decode, S16BE stereo */
 static uint32_t gran, ring_bytes;
 
 static uint32_t get_w(void) { return amb_be32(*(volatile uint32_t *)(ctl + AMB_CTL_WRITE(gran))); }
@@ -99,6 +103,42 @@ static uint8_t *load(const char *path, uint32_t *len)
 
 /* ---- the audio-group route ---------------------------------------------------------- */
 
+static uint32_t hist_get(uint32_t off)
+{
+    return amb_be32(*(volatile const uint32_t *)(ctl + AMB_CTL_HIST(gran) + off));
+}
+
+/* The n frames playing now, from the history, against the reference at the
+ * track's frame p (the played count's). Returns 0 ok, 1 too early, -1 bad. */
+static int hist_check(uint32_t p, uint32_t n, uint32_t *r_minus_p)
+{
+    uint32_t w = hist_get(AMB_HIST_W), r = hist_get(AMB_HIST_R), w2, i;
+    const uint8_t *pcm = ctl + AMB_CTL_HIST(gran) + AMB_HIST_PCM;
+    uint8_t got[512 * 4];
+
+    if (hist_get(AMB_HIST_SIZE) != AMB_HIST_FRAMES) {
+        printf("FAIL: the history's size is %u\n", hist_get(AMB_HIST_SIZE));
+        return -1;
+    }
+    if (r - w < 0x80000000u && r != w) {
+        printf("FAIL: the history's R %u is past its W %u\n", r, w);
+        return -1;
+    }
+    if (p < n || r - n < w - AMB_HIST_FRAMES)
+        return 1;
+    for (i = 0; i < n; i++)
+        memcpy(got + 4 * i, pcm + ((r - n + i) & (AMB_HIST_FRAMES - 1)) * 4, 4);
+    w2 = hist_get(AMB_HIST_W);
+    if (w2 - AMB_HIST_FRAMES > r - n && w2 - AMB_HIST_FRAMES - (r - n) < 0x80000000u)
+        return 1; /* overwritten meanwhile: a client would take them again */
+    *r_minus_p = r - p;
+    if (memcmp(got, ref_pcm + 4u * (p - n), 4u * n)) {
+        printf("FAIL: the history's %u frames before R %u are not the track's before frame %u\n", n, r, p);
+        return -1;
+    }
+    return 0;
+}
+
 static int tap_read(uint32_t *peaks, uint32_t *seq_out)
 {
     const uint8_t *tap = ctl + AMB_CTL_TAP(gran);
@@ -114,6 +154,7 @@ static int run_audio(svc *s, const char *in, uint32_t ref_len, uint32_t seek_ms,
 {
     uint32_t m[8], idle, w, last_w = 0, start = 0, final = 0, rate = 0, iter = 0;
     uint32_t paused_at = 0, still = 0, seq0 = 0, peaks = 0, seq = 0;
+    uint32_t hist_ok = 0, rp = 0, rp0 = 0, last_r = 0;
     int opened = 0, ended = 0, stage = 0;
 
     strcpy((char *)ctl + AMB_CTL_REQ(gran), in);
@@ -165,6 +206,27 @@ static int run_audio(svc *s, const char *in, uint32_t ref_len, uint32_t seek_ms,
             return 1;
         }
         last_w = w;
+        {
+            uint32_t r_now = hist_get(AMB_HIST_R);
+            if (r_now - last_r > 0x80000000u) {
+                printf("FAIL: the history's R went backwards (%u after %u)\n", r_now, last_r);
+                return 1;
+            }
+            last_r = r_now;
+        }
+        if (!ctl_test && opened && w != start && iter % 7u == 0) {
+            int h = hist_check((w - start) / 4u, 512, &rp);
+            if (h < 0)
+                return 1;
+            if (h == 0) {
+                if (hist_ok && rp != rp0) {
+                    printf("FAIL: the history's R moved against the played count (%u, was %u)\n", rp, rp0);
+                    return 1;
+                }
+                rp0 = rp;
+                hist_ok++;
+            }
+        }
         if (ended && w == final)
             break;
         if (ctl_test && opened && rate) {
@@ -233,6 +295,12 @@ static int run_audio(svc *s, const char *in, uint32_t ref_len, uint32_t seek_ms,
         if (q_get(&to_client, m) == 1 && m[0] == AMB_A_STATS)
             printf("STATS: %u frames decoded, %u ms of sound, %u underruns\n", m[1], m[3], m[6]);
     }
+    if (!ctl_test && hist_ok < 20) {
+        printf("FAIL: the history was checked only %u times\n", hist_ok);
+        return 1;
+    }
+    if (!ctl_test)
+        printf("history: %u checks, the 512 frames before R equal the track's at the played count\n", hist_ok);
     printf("played %u bytes on the audio route, to END's final count\n", final - start);
     {
         uint32_t o[8] = { AMB_C_CLOSE, 0, 0, 0, 0, 0, 0, 0 };
@@ -275,6 +343,7 @@ int aar_main(int argc, char **argv)
     }
     seek_ms = (uint32_t)atoi(argv[3]);
     ref = load(argv[2], &ref_len);
+    ref_pcm = ref;
     if (!ref) {
         printf("FAIL: no %s\n", argv[2]);
         return 1;

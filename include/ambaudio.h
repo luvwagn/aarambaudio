@@ -13,7 +13,7 @@
 
 #include <stdint.h>
 
-#define AMB_PROTO_VERSION 3u
+#define AMB_PROTO_VERSION 4u
 
 /*
  * Overview
@@ -96,6 +96,25 @@
  * The format applies to the ring only: a track taking the audio route
  * (AMB_OPEN_AUDIO granted) plays at its own rate, 16-bit stereo, as before,
  * and OPENED's word 2 is that rate.
+ *
+ * The history (version 4): what is playing now, on the audio route
+ * ---------------------------------------------------------------
+ * The tap (version 2) holds what was last *sent* to the output, which is heard
+ * up to AMB_AUDIO_AHEAD_MS later. For pictures in time with the sound (a
+ * spectrum, a scope, a visual plug-in) the app also keeps a history (offset
+ * 4*G, app-written): the last AMB_HIST_FRAMES frames it sent, S16BE stereo,
+ * before VOLUME (as a client's pictures of its own playback are), each at
+ * frame position p in hist[p % AMB_HIST_FRAMES]. Positions count frames sent
+ * on the audio route since the app started, across tracks, seeks and rates;
+ * they never go backwards.
+ *   AMB_HIST_SIZE   AMB_HIST_FRAMES (a power of two)
+ *   AMB_HIST_W      the position after the newest frame in the history
+ *   AMB_HIST_R      the position of the frame the output plays now (<= W)
+ *   AMB_HIST_RATE   the rate of the frames at R
+ * To take the n frames playing now: read W and R, copy positions [R - n, R)
+ * (each must be >= W - AMB_HIST_FRAMES), then read W again: if
+ * W' - AMB_HIST_FRAMES > R - n, frames were overwritten while copying; take
+ * them again. R is updated whenever the write count is, so they agree.
  */
 
 /* Shared layout */
@@ -112,6 +131,14 @@
 #define AMB_TAP_PCM        16u           /* tap: S16BE stereo frames */
 #define AMB_TAP_BYTES      (AMB_TAP_PCM + AMB_TAP_FRAMES * AMB_FRAME_BYTES)
 #define AMB_AUDIO_AHEAD_MS 200u          /* audio route: queued at most (and half the ring) */
+#define AMB_CTL_HIST(g)    (4u * (g))    /* offset of the history (version 4) */
+#define AMB_HIST_FRAMES    16384u        /* 0.34 s at 48 kHz: the queue and 2.7 frames of 4096 */
+#define AMB_HIST_SIZE      0u            /* history: words at these offsets, big-endian */
+#define AMB_HIST_W         4u
+#define AMB_HIST_R         8u
+#define AMB_HIST_RATE      12u
+#define AMB_HIST_PCM       16u           /* then AMB_HIST_FRAMES S16BE stereo frames */
+#define AMB_HIST_BYTES     (AMB_HIST_PCM + AMB_HIST_FRAMES * AMB_FRAME_BYTES)
 
 /* Message words: 8 big-endian uint32. Word 0 is the type. */
 #define AMB_W_TYPE 0
