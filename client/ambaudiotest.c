@@ -4,6 +4,7 @@
  *   AmbAudioTest APP=ambaudio.elf FILE=MUSIC:song.m4a [TO=RAM:out.raw]
  *                [SEEK=ms [AFTER=ms]] [PLAY] [UNIT=n]
  *                [CARD [VOLUME=percent] [PAUSEAT=ms]]
+ *                [DIV=2|4] [MONO] [BITS=8]
  *
  * Loads the AAR app in service mode, serves its file requests with aar_serve,
  * sends OPEN for FILE and reads the PCM ring as Ambiance would:
@@ -16,6 +17,10 @@
  *     when the card grants the track's rate (firmware from 573ef07 grants 22.05,
  *     44.1 and 48 kHz); otherwise the track falls back to the ring and is read
  *     as above. VOLUME sets the app's volume, PAUSEAT pauses for 2 s there.
+ *   - DIV, MONO, BITS=8: the ring's format (protocol 3): the rate halved (2)
+ *     or quartered (4) on the ARM, one channel, 8-bit samples, as Ambiance
+ *     would ask for Paula. PLAY then hands AHI that format; TO writes it.
+ *     Ignored by a track that takes CARD's route.
  * SEEK asks for a seek once AFTER ms of sound (default 3000) has been read.
  * At the end it prints the times: wall clock, the 68k's reads of the card,
  * and the app's own decode time (its STATS).
@@ -51,10 +56,12 @@ struct GfxBase *GfxBase;
 struct IntuitionBase *IntuitionBase;
 struct Device *TimerBase;
 
-static const char version[] = "$VER: AmbAudioTest 0.2 (29.11.2026)";
+static const char version[] = "$VER: AmbAudioTest 0.3 (13.12.2026)";
 
-#define TEMPLATE "APP/A,FILE/A,TO/K,SEEK/K/N,AFTER/K/N,PLAY/S,UNIT/K/N,CARD/S,VOLUME/K/N,PAUSEAT/K/N"
-enum { A_APP, A_FILE, A_TO, A_SEEK, A_AFTER, A_PLAY, A_UNIT, A_CARD, A_VOLUME, A_PAUSEAT, A_COUNT };
+#define TEMPLATE "APP/A,FILE/A,TO/K,SEEK/K/N,AFTER/K/N,PLAY/S,UNIT/K/N,CARD/S,VOLUME/K/N,PAUSEAT/K/N," \
+                 "DIV/K/N,MONO/S,BITS/K/N"
+enum { A_APP, A_FILE, A_TO, A_SEEK, A_AFTER, A_PLAY, A_UNIT, A_CARD, A_VOLUME, A_PAUSEAT,
+       A_DIV, A_MONO, A_BITS, A_COUNT };
 
 /* ---- time ----------------------------------------------------------------------- */
 
@@ -129,6 +136,21 @@ static LONG send(AARHandle *h, ULONG type, ULONG w1, ULONG w2)
     return send3(h, type, w1, w2, 0);
 }
 
+/* OPEN with the ring's format (protocol 3). */
+static LONG send_open(AARHandle *h, ULONG len, ULONG flags, ULONG div, ULONG fmt)
+{
+    AARMessage m;
+    ULONG w[8] = { 0 };
+
+    w[0] = AMB_C_OPEN;
+    w[1] = len;
+    w[3] = flags;
+    w[4] = div;
+    w[5] = fmt;
+    memcpy(m.bytes, w, 32);
+    return AARSendMessage(h, &m);
+}
+
 /* ---- AHI ---------------------------------------------------------------------------- */
 
 #define AHI_SLOTS 2
@@ -141,6 +163,8 @@ typedef struct ahi {
     int                last;          /* the slot sent last, -1 none */
     ULONG              chunk;         /* bytes a slot */
     ULONG              rate;
+    ULONG              fb;            /* bytes a frame */
+    ULONG              type;          /* AHIST_* */
     int                open;
     ULONG              played;        /* bytes handed to AHI */
 } ahi;
@@ -170,12 +194,15 @@ static int ahi_open(ahi *a, int unit)
     return 1;
 }
 
-static int ahi_buffers(ahi *a, ULONG rate)
+static int ahi_buffers(ahi *a, ULONG rate, ULONG fmt)
 {
     int i;
 
     a->rate = rate;
-    a->chunk = (rate / 10u) * AMB_FRAME_BYTES; /* 100 ms a slot */
+    a->fb = AMB_FMT_FRAME_BYTES(fmt);
+    a->type = (fmt & AMB_FMT_S8) ? ((fmt & AMB_FMT_MONO) ? AHIST_M8S : AHIST_S8S)
+                                 : ((fmt & AMB_FMT_MONO) ? AHIST_M16S : AHIST_S16S);
+    a->chunk = (rate / 10u) * a->fb; /* 100 ms a slot */
     for (i = 0; i < AHI_SLOTS; i++) {
         a->buf[i] = (UBYTE *)AllocVec(a->chunk, MEMF_PUBLIC);
         if (!a->buf[i])
@@ -215,7 +242,7 @@ static void ahi_send(ahi *a, int i, ULONG bytes)
     r->ahir_Std.io_Length = bytes;
     r->ahir_Std.io_Offset = 0;
     r->ahir_Frequency = a->rate;
-    r->ahir_Type = AHIST_S16S;
+    r->ahir_Type = a->type;
     r->ahir_Volume = 0x10000;
     r->ahir_Position = 0x8000;
     r->ahir_Link = (a->last >= 0 && a->busy[a->last]) ? a->req[a->last] : NULL;
@@ -266,12 +293,15 @@ typedef struct client {
     ULONG               gran, ring_bytes;
     ULONG               r;            /* read count */
     ULONG               rate;
+    ULONG               fb;           /* the ring's bytes a frame */
+    ULONG               fmt;          /* AMB_FMT_* of this track's ring */
     int                 opened, seeking, ended, closed, stats;
     int                 route;        /* AMB_ROUTE_* of this track */
     ULONG               start;        /* write count where the track starts */
     ULONG               taps, peak_l, peak_r, tap_seq;
     ULONG               final;
     LONG                status;
+    int                 asked_format; /* OPEN carried AMB_OPEN_FORMAT */
     /* statistics */
     unsigned long long  copy_us, t_open, t_first;
     ULONG               copied;
@@ -295,7 +325,7 @@ static void set_read(client *c, ULONG r)
     AARSharedPublish(c->h, &c->ctl, AMB_CTL_READ(c->gran), 4);
 }
 
-/* Copies up to n bytes of PCM out of the ring (n a multiple of 4). */
+/* Copies up to n bytes of PCM out of the ring, whole frames. */
 static ULONG take(client *c, UBYTE *dst, ULONG n)
 {
     ULONG w = ring_write_count(c), avail = w - c->r, pos, first;
@@ -305,7 +335,7 @@ static ULONG take(client *c, UBYTE *dst, ULONG n)
         avail = c->final - c->r;
     if (n > avail)
         n = avail;
-    n &= ~3UL;
+    n -= n % c->fb;
     if (!n)
         return 0;
     t0 = now_us();
@@ -365,8 +395,17 @@ static void on_message(client *c, const AARMessage *m)
         c->rate = getw(m, 2);
         c->route = (int)AMB_OPENED_ROUTE(getw(m, 6));
         c->start = getw(m, 7);
+        if (c->route == AMB_ROUTE_AUDIO)
+            c->fmt = 0;                 /* the audio route: the track's own format */
+        c->fb = AMB_FMT_FRAME_BYTES(c->fmt);
+        if (c->asked_format)
+            printf("OPENED: the track %lu Hz, %lu channels; the ring %lu Hz, %s, %s; ",
+                   (unsigned long)AMB_OPENED_SRC_RATE(getw(m, 3)),
+                   (unsigned long)AMB_OPENED_SRC_CHANNELS(getw(m, 3)), (unsigned long)c->rate,
+                   (c->fmt & AMB_FMT_MONO) ? "mono" : "stereo", (c->fmt & AMB_FMT_S8) ? "8-bit" : "16-bit");
         printf("OPENED: %lu Hz, %lu channels, %lu ms, %lu bit/s (in %lu ms), %s",
-               (unsigned long)c->rate, (unsigned long)getw(m, 3), (unsigned long)getw(m, 4),
+               (unsigned long)c->rate, (unsigned long)(c->asked_format ? AMB_OPENED_SRC_CHANNELS(getw(m, 3)) : getw(m, 3)),
+               (unsigned long)getw(m, 4),
                (unsigned long)getw(m, 5), (unsigned long)((now_us() - c->t_open) / 1000ULL),
                c->route == AMB_ROUTE_AUDIO ? "on the card's audio route\n" : "through the ring");
         if (c->route != AMB_ROUTE_AUDIO) {
@@ -449,7 +488,7 @@ int main(void)
     struct aar_serve_result res;
     BPTR out = 0;
     ULONG reason = 0, seek_ms = 0, after_ms = 3000, unit = AHI_DEFAULT_UNIT;
-    ULONG volume = 100, pause_at = 0;
+    ULONG volume = 100, pause_at = 0, div = 1, fmt = 0;
     int play, card, want_seek = 0, sent_seek = 0, code = 20, quit_sent = 0, pause_state = 0;
     unsigned long long t_pause = 0;
     unsigned long long t_start = 0;
@@ -475,6 +514,20 @@ int main(void)
         after_ms = *(ULONG *)args[A_AFTER];
     if (args[A_UNIT])
         unit = *(ULONG *)args[A_UNIT];
+    if (args[A_DIV])
+        div = *(ULONG *)args[A_DIV];
+    if (args[A_MONO])
+        fmt |= AMB_FMT_MONO;
+    if (args[A_BITS] && *(ULONG *)args[A_BITS] == 8)
+        fmt |= AMB_FMT_S8;
+    if (div != 1 && div != 2 && div != 4) {
+        puts("AmbAudioTest: DIV is 1, 2 or 4");
+        FreeArgs(rd);
+        return 10;
+    }
+    c.fmt = fmt;
+    c.fb = AMB_FMT_FRAME_BYTES(fmt);
+    c.asked_format = div != 1 || fmt != 0;
     if (!stack_ok()) {
         puts("AmbAudioTest: run Stack 32768 first.");
         FreeArgs(rd);
@@ -572,19 +625,20 @@ int main(void)
                     req[len] = 0;
                     AARSharedPublish(c.h, &c.ctl, AMB_CTL_REQ(c.gran), AMB_REQ_BYTES);
                     c.t_open = now_us();
-                    send3(c.h, AMB_C_OPEN, len, 0, card ? AMB_OPEN_AUDIO : 0);
+                    send_open(c.h, len, (card ? AMB_OPEN_AUDIO : 0) | (c.asked_format ? AMB_OPEN_FORMAT : 0),
+                              div, fmt);
                 }
                 if (getw(&m, 0) == AMB_A_OPENED && c.opened && c.route == AMB_ROUTE_AUDIO &&
                     volume != 100)
                     send(c.h, AMB_C_VOLUME, volume >= 100 ? 65536UL : volume * 65536UL / 100UL, 0);
-                if (getw(&m, 0) == AMB_A_OPENED && c.opened && play && !ahi_buffers(&a, c.rate)) {
+                if (getw(&m, 0) == AMB_A_OPENED && c.opened && play && !ahi_buffers(&a, c.rate, c.fmt)) {
                     puts("AmbAudioTest: no memory for AHI buffers");
                     aar_serve_stop(s);
                 }
             }
             busy = 0;
             if (c.opened && !c.seeking && !quit_sent) {
-                ULONG played_ms = c.rate ? (ULONG)((unsigned long long)(c.copied / AMB_FRAME_BYTES) *
+                ULONG played_ms = c.rate ? (ULONG)((unsigned long long)(c.copied / c.fb) *
                                                    1000ULL / c.rate) : 0;
                 if (c.route == AMB_ROUTE_AUDIO) {
                     follow_audio(&c);
@@ -622,7 +676,7 @@ int main(void)
                     }
                 }
                 if (want_seek && !sent_seek && c.rate &&
-                    (unsigned long long)(c.copied / AMB_FRAME_BYTES) * 1000ULL / c.rate >= after_ms) {
+                    (unsigned long long)(c.copied / c.fb) * 1000ULL / c.rate >= after_ms) {
                     send(c.h, AMB_C_SEEK, seek_ms, 0);
                     c.seeking = 1;
                     sent_seek = 1;
@@ -645,7 +699,7 @@ int main(void)
 
     {
         unsigned long long wall = now_us() - c.t_open;
-        ULONG audio_ms = c.rate ? (ULONG)((unsigned long long)(c.copied / AMB_FRAME_BYTES) * 1000ULL / c.rate) : 0;
+        ULONG audio_ms = c.rate ? (ULONG)((unsigned long long)(c.copied / c.fb) * 1000ULL / c.rate) : 0;
         ULONG copy_ms = (ULONG)(c.copy_us / 1000ULL);
         printf("\n%lu ms of sound (%lu bytes) %s in %lu ms from OPEN; first PCM after %lu ms\n",
                (unsigned long)audio_ms, (unsigned long)c.copied,

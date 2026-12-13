@@ -87,6 +87,39 @@ printf '%-16s ' "fallback (32 kHz)"
 out=$("$H/svc_test" --headless --root . -- lc32.m4a raw_lc32.raw 9000 fallback 2>&1 || true)
 if printf '%s\n' "$out" | grep -q '^PASS'; then echo "ring route, as it should"; else echo "FAIL"; printf '%s\n' "$out"; fail=1; fi
 
+echo "== the ring's format (protocol 3): rate halved or quartered, mono, 8-bit"
+printf '%-16s ' "half_test"
+out=$("$H/half_test" 2>&1 || true)
+if printf '%s\n' "$out" | grep -q '^PASS'; then
+    printf '%s\n' "$out" | grep -E 'folds|fold to|level' | sed -n '1p;6p' | tr '\n' ';'; echo
+else
+    echo "FAIL"; printf '%s\n' "$out"; fail=1
+fi
+# file, divisor, format (1 mono, 2 8-bit), seek ms (0: none)
+for c in "lc44np.m4a 2 0 0" "lc48np.aac 2 3 0" "mc51np.m4a 4 0 0" "lc22m.m4a 2 0 0" \
+         "lc44np.m4a 2 1 9000" "lc48np.aac 4 2 9000" "lc44np.m4a 1 3 9000" "lc22m.m4a 2 2 9000"; do
+    set -- $c
+    b=${1%.*}
+    printf '%-16s /%s fmt %s %-5s ' "$1" "$2" "$3" "$([ "$4" = 0 ] && echo end || echo "seek")"
+    [ -f "raw_$b.raw" ] || "$H/ambaudio" --headless --root . -- "$1" "raw_$b.raw" >/dev/null 2>&1
+    out=$("$H/svc_test" --headless --root . -- "$1" "raw_$b.raw" "$4" format "$2" "$3" \
+          $([ "$4" = 0 ] && echo noseek) 2>&1 || true)
+    if printf '%s\n' "$out" | grep -q '^PASS'; then
+        reached=$(printf '%s\n' "$out" | sed -n 's/^REACHED //p')
+        src=$(printf '%s\n' "$out" | sed -n 's/^SRCRATE //p')
+        if res=$(python3 "$TOP/tests/fmtcheck.py" "raw_$b.raw" fmt_before.raw fmt_after.raw "$2" "$3" "${reached:-0}" "$src"); then
+            printf '%s\n' "$res" | tail -1
+        else
+            echo "FAIL"; printf '%s\n' "$res"; fail=1
+        fi
+    else
+        echo "FAIL"; printf '%s\n' "$out"; fail=1
+    fi
+done
+printf '%-16s ' "divisor 3"
+out=$("$H/svc_test" --headless --root . -- lc44np.m4a raw_lc44np.raw 0 format 3 0 noseek 2>&1 || true)
+if printf '%s\n' "$out" | grep -q 'OPENED status -'; then echo "refused, as it should"; else echo "FAIL"; printf '%s\n' "$out"; fail=1; fi
+
 echo "== broken and foreign files must fail cleanly"
 head -c 100000 lc44s_fast.m4a > cut.m4a
 head -c 3000 lc44s.m4a > cut2.m4a

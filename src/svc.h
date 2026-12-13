@@ -14,6 +14,7 @@
 
 #include "aar/app.h"
 #include "track.h"
+#include "half.h"
 
 typedef struct svc_ops {
     int (*send)(const uint32_t w[8]);  /* AAR_OK or AAR_E_BUSY */
@@ -41,6 +42,12 @@ typedef struct svc {
     int        paused;
     uint32_t   volume;       /* 0..65536 */
     uint32_t   tap_seq;
+    /* the ring's format (protocol version 3) */
+    uint32_t   div;          /* 1, 2 or 4 */
+    uint32_t   fmt;          /* AMB_FMT_* */
+    amb_conv  *conv;         /* allocated at the first divisor above 1 */
+    int        flushed;      /* the converter's tail is out; END follows */
+    int        end_rc;       /* the track's end, held while the tail plays */
     /* statistics */
     uint32_t   frames_decoded;
     uint64_t   decode_us;

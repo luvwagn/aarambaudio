@@ -22,7 +22,7 @@ target_compile_definitions(faad_amb PRIVATE HAVE_INTTYPES_H=1 HAVE_MEMCPY=1 HAVE
 target_compile_options(faad_amb PRIVATE -w)
 target_link_libraries(faad_amb PUBLIC m)
 
-set(CORE ${TOP}/src/svc.c ${TOP}/src/aac.c ${TOP}/src/mp4.c ${TOP}/src/io.c)
+set(CORE ${TOP}/src/svc.c ${TOP}/src/half.c ${TOP}/src/aac.c ${TOP}/src/mp4.c ${TOP}/src/io.c)
 
 aar_host_executable(ambaudio SOURCES ${TOP}/src/main.c ${CORE})
 target_include_directories(ambaudio PRIVATE ${TOP}/include ${TOP}/src)
@@ -31,3 +31,8 @@ target_link_libraries(ambaudio PRIVATE faad_amb)
 aar_host_executable(svc_test SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/svc_test.c ${CORE})
 target_include_directories(svc_test PRIVATE ${TOP}/include ${TOP}/src ${AAR_SDK}/host-runner/include)
 target_link_libraries(svc_test PRIVATE faad_amb)
+
+# The rate halving on its own (plain C, no runner): tones, folding, lengths.
+add_executable(half_test ${CMAKE_CURRENT_SOURCE_DIR}/half_test.c ${TOP}/src/half.c)
+target_include_directories(half_test PRIVATE ${TOP}/src)
+target_link_libraries(half_test PRIVATE m)

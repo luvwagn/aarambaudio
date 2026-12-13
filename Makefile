@@ -18,7 +18,7 @@ FAAD := third_party/faad2
 FAAD_SRCS := $(sort $(wildcard $(FAAD)/libfaad/*.c))
 
 APP := ambaudio
-SRCS := src/main.c src/svc.c src/aac.c src/mp4.c src/io.c $(FAAD_SRCS)
+SRCS := src/main.c src/svc.c src/half.c src/aac.c src/mp4.c src/io.c $(FAAD_SRCS)
 
 # FAAD2's own build defines these (its CMakeLists.txt).
 FAAD_DEFS := -DHAVE_INTTYPES_H=1 -DHAVE_MEMCPY=1 -DHAVE_STRING_H=1 -DHAVE_STRINGS_H=1 \
