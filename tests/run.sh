@@ -121,6 +121,36 @@ printf '%-16s ' "divisor 3"
 out=$("$H/svc_test" --headless --root . -- lc44np.m4a raw_lc44np.raw 0 format 3 0 noseek 2>&1 || true)
 if printf '%s\n' "$out" | grep -q 'OPENED status -'; then echo "refused, as it should"; else echo "FAIL"; printf '%s\n' "$out"; fail=1; fi
 
+echo "== push mode (protocol 5): the file's bytes from the client, as a server's would come"
+# moov at the end (asked for from the end, then from the data again), at the
+# start, ADTS (its seek counts frames from the start: asked for from 0), 5.1;
+# a slow network (the app waits, and the seek comes while it does); a seek
+# back; ADTS without a size
+[ -f lc44npend.m4a ] || python3 "$TOP/tests/moovend.py" lc44np.m4a lc44npend.m4a
+for c in "lc44npend.m4a push 9000" "lc44np.m4a push 9000" "lc48np.aac push 9000" "mc51np.m4a push 9000" \
+         "lc44npend.m4a pushslow 9000" "mc51np.m4a push 500" "lc48np.aac pushnosize 9000"; do
+    set -- $c
+    b=${1%.*}
+    printf '%-16s %-11s %-5s ' "$1" "$2" "$3"
+    [ -f "raw_$b.raw" ] || "$H/ambaudio" --headless --root . -- "$1" "raw_$b.raw" >/dev/null 2>&1
+    out=$("$H/svc_test" --headless --root . -- "$1" "raw_$b.raw" "$3" "$2" 2>&1 || true)
+    if printf '%s\n' "$out" | grep -q '^PASS'; then
+        printf '%s; %s\n' "$(printf '%s\n' "$out" | grep -o '^push: [0-9]* NEEDs.*message' | sed 's/, [0-9]* segments;//')" \
+            "$(printf '%s\n' "$out" | grep -o 'matches the reference from frame [0-9]*')"
+    else
+        echo "FAIL"; printf '%s\n' "$out" | tail -15; fail=1
+    fi
+done
+printf '%-16s %-11s %-5s ' "cut.m4a" "push" ""
+[ -f raw_lc44s_fast.raw ] || "$H/ambaudio" --headless --root . -- lc44s_fast.m4a raw_lc44s_fast.raw >/dev/null 2>&1
+head -c 100000 lc44s_fast.m4a > cut.m4a
+out=$("$H/svc_test" --headless --root . -- cut.m4a raw_lc44s_fast.raw 0 push 2>&1 || true)
+if printf '%s\n' "$out" | grep -q 'END: status\|OPENED status'; then
+    echo "ends cleanly: $(printf '%s\n' "$out" | grep -o 'END: status [-0-9]*\|OPENED status [-0-9]*' | head -1)"
+else
+    echo "FAIL"; printf '%s\n' "$out" | tail -8; fail=1
+fi
+
 echo "== broken and foreign files must fail cleanly"
 head -c 100000 lc44s_fast.m4a > cut.m4a
 head -c 3000 lc44s.m4a > cut2.m4a

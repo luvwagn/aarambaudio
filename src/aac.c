@@ -183,7 +183,29 @@ static int read_frame(amb_track *t, uint32_t *len)
     }
 }
 
+static int open_rest(amb_track *t);
+
 int track_open(amb_track *t, const char *path)
+{
+    int rc;
+
+    memset(t, 0, sizeof *t);
+    t->io.fd = -1;
+    rc = io_open(&t->io, path);
+    if (rc)
+        return rc;
+    return open_rest(t);
+}
+
+int track_open_push(amb_track *t, amb_push *push, int64_t size)
+{
+    memset(t, 0, sizeof *t);
+    io_open_push(&t->io, push, size);
+    return open_rest(t);
+}
+
+/* The rest of an open, the io ready. */
+static int open_rest(amb_track *t)
 {
     NeAACDecConfigurationPtr cfg;
     NeAACDecFrameInfo fi;
@@ -192,11 +214,6 @@ int track_open(amb_track *t, const char *path)
     uint32_t len = 0, arate = 0;
     int rc, made, tries;
 
-    memset(t, 0, sizeof *t);
-    t->io.fd = -1;
-    rc = io_open(&t->io, path);
-    if (rc)
-        return rc;
     t->frame_max = ADTS_MAX;
     t->frame = (uint8_t *)malloc(t->frame_max);
     t->aac = NeAACDecOpen();

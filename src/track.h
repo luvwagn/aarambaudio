@@ -38,6 +38,9 @@ typedef struct amb_track {
 
 /* 0, AMB_E_* or AAR_E_*. */
 int  track_open(amb_track *t, const char *path);
+/* Push mode (protocol 5): the bytes from the client through push (size 0
+ * unknown). The same codes, and AMB_E_ABORT when a message ended a wait. */
+int  track_open_push(amb_track *t, amb_push *push, int64_t size);
 /* The next block of stereo frames (host byte order) in *pcm, *frames of them.
  * 0 ok (frames may be 0 for a frame the decoder holds back), 1 end of track,
  * or a negative error. *pcm is valid until the next call. */

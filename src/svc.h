@@ -19,6 +19,9 @@
 typedef struct svc_ops {
     int (*send)(const uint32_t w[8]);  /* AAR_OK or AAR_E_BUSY */
     int (*poll)(uint32_t w[8]);        /* 1 got one, 0 none, <0 error */
+    /* Push mode: wait up to us for a message or the client's bytes (a test
+     * runs its client here). Nonzero: the app is to stop. */
+    int (*wait)(uint32_t us);
 } svc_ops;
 
 #define SVC_OUTBOX 8
@@ -54,6 +57,12 @@ typedef struct svc {
     uint32_t   frames_decoded;
     uint64_t   decode_us;
     uint64_t   audio_frames;
+    /* push mode (protocol version 5) */
+    amb_push   push;
+    uint32_t   stash[8];     /* a message that ended a wait for bytes, still to do */
+    int        stashed;
+    uint32_t   push_waits;   /* statistics: waits for bytes, and those a message ended */
+    uint32_t   push_aborts;
     /* messages the queue refused */
     uint32_t   outbox[SVC_OUTBOX][8];
     int        nout;

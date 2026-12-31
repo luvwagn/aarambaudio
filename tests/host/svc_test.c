@@ -4,6 +4,7 @@
  *
  *   svc_test IN REF.raw SEEK_MS [ring|fallback|audio|audioctl]
  *   svc_test IN REF.raw SEEK_MS format DIV FMT [noseek]
+ *   svc_test IN REF.raw SEEK_MS push|pushslow|pushnosize
  *
  * ring (default) and fallback: as below; fallback asks for the audio-group
  * route with a track whose rate it cannot take and checks that the ring is
@@ -19,6 +20,10 @@
  * alignment, and writes what came before and after the seek to fmt_before.raw
  * and fmt_after.raw (and the reached ms to stdout) for tests/fmtcheck.py,
  * which compares them with its own filtering of REF. noseek plays to the end.
+ * push (protocol 5): as ring, but the file's bytes come from the client
+ * through the input ring, as a server's would: uneven pieces, NEED answered
+ * from the offset asked. pushslow: few bytes, seldom, and the SEEK sent while
+ * the app waits for bytes. pushnosize: OPEN without the size (ADTS).
  *
  * Plays IN through svc.c as Ambiance would: HELLO, OPEN, reading the PCM
  * ring in uneven chunks, one SEEK after 3 s of sound, then to the END. The
@@ -63,7 +68,8 @@ static int q_get(q *x, uint32_t w[8])
 
 static int app_send(const uint32_t w[8]) { return q_put(&to_client, w); }
 static int app_poll(uint32_t w[8]) { return q_get(&to_app, w); }
-static const svc_ops ops = { app_send, app_poll };
+static int test_wait(uint32_t us);
+static const svc_ops ops = { app_send, app_poll, test_wait };
 
 /* ---- the simulated client ------------------------------------------------------------ */
 
@@ -99,6 +105,123 @@ static uint8_t *load(const char *path, uint32_t *len)
     aar_file_close(fd);
     *len = n;
     return p;
+}
+
+/* ---- push mode (version 5): the client's side, a simulated server ---------------------- */
+
+static int push_on;              /* this run pushes the file's bytes */
+static int push_slow;            /* a slow network: few bytes, seldom */
+static uint8_t *file;            /* the whole file, as a server has it */
+static uint32_t file_len;
+static uint32_t p_seg, p_pos, p_cnt;   /* the segment, its next offset, the input write count */
+static uint32_t p_start;               /* the count the last segment was said to start at */
+static int p_end_sent;
+static uint32_t p_needs, p_calls;
+static uint32_t inbox[QN][8];    /* messages for the main loop, NEED taken out */
+static int in_head, in_tail;
+
+static uint32_t in_r(void) { return amb_be32(*(volatile uint32_t *)(ctl + AMB_CTL_IN_R(gran))); }
+static void set_in_w(uint32_t w) { *(volatile uint32_t *)(ctl + AMB_CTL_IN_W(gran)) = amb_be32(w); }
+
+/* Some bytes of the segment into the input ring, as a network gives them. */
+static void push_pump(void)
+{
+    uint32_t room, n, i;
+
+    if (!push_on)
+        return;
+    p_calls++;
+    if (push_slow && p_calls % 5u)
+        return;
+    if (p_pos >= file_len) {
+        if (!p_end_sent) {
+            uint32_t m[8] = { AMB_C_PUSH_END, p_seg, p_cnt, 0, 0, 0, 0, 0 };
+            if (q_put(&to_app, m) == AAR_OK)
+                p_end_sent = 1;
+        }
+        return;
+    }
+    {
+        /* the app's read count, or the segment's start until it has taken it */
+        uint32_t r = in_r();
+        if ((int32_t)(r - p_start) < 0)
+            r = p_start;
+        room = AMB_IN_BYTES - (p_cnt - r);
+    }
+    if (room > AMB_IN_BYTES) {
+        printf("FAIL: the app read past the input's write count\n");
+        exit(1);
+    }
+    n = push_slow ? (p_calls * 131u) % 1500u + 1u : (p_calls * 7919u) % 30000u + 1u;
+    if (n > room)
+        n = room;
+    if (n > file_len - p_pos)
+        n = file_len - p_pos;
+    for (i = 0; i < n; i++)
+        ctl[AMB_CTL_IN_RING(gran) + ((p_cnt + i) & (AMB_IN_BYTES - 1u))] = file[p_pos + i];
+    p_pos += n;
+    p_cnt += n;
+    set_in_w(p_cnt);
+}
+
+/* The app's messages: NEED answered at once (a new fetch from there), the
+ * rest kept for the main loop. */
+static void client_drain(void)
+{
+    uint32_t m[8];
+
+    while (q_get(&to_client, m) == 1) {
+        if (m[0] == AMB_A_NEED) {
+            uint32_t o[8] = { AMB_C_PUSH_AT, m[1], m[2], 0, 0, 0, 0, 0 };
+            if (m[1] != p_seg + 1u) {
+                printf("FAIL: NEED for segment %u after %u\n", m[1], p_seg);
+                exit(1);
+            }
+            p_needs++;
+            printf("NEED: segment %u from offset %u\n", m[1], m[2]);
+            p_seg = m[1];
+            p_pos = m[2];
+            p_end_sent = 0;
+            o[3] = p_cnt;
+            p_start = p_cnt;
+            q_put(&to_app, o);
+            continue;
+        }
+        if ((in_tail + 1) % QN == in_head) {
+            printf("FAIL: client inbox full\n");
+            exit(1);
+        }
+        memcpy(inbox[in_tail], m, 32);
+        in_tail = (in_tail + 1) % QN;
+    }
+}
+
+static int client_get(uint32_t m[8])
+{
+    client_drain();
+    if (in_head == in_tail)
+        return 0;
+    memcpy(m, inbox[in_head], 32);
+    in_head = (in_head + 1) % QN;
+    return 1;
+}
+
+static uint32_t seek_in_wait;   /* pushslow: a SEEK sent while the app waits (ms + 1) */
+
+/* The app waits for bytes: the network meanwhile (and, slowly, the user's
+ * seek, which must end the wait). */
+static int test_wait(uint32_t us)
+{
+    (void)us;
+    client_drain();
+    if (seek_in_wait) {
+        uint32_t m[8] = { AMB_C_SEEK, seek_in_wait - 1u, 0, 0, 0, 0, 0, 0 };
+        q_put(&to_app, m);
+        seek_in_wait = 0;
+        return 0;
+    }
+    push_pump();
+    return 0;
 }
 
 /* ---- the audio-group route ---------------------------------------------------------- */
@@ -332,6 +455,7 @@ int aar_main(int argc, char **argv)
     int opened = 0, seeking = 0, seeked = 0, ended = 0, i;
     const char *mode = argc > 4 ? argv[4] : "ring";
     int fmt_mode = !strcmp(mode, "format");
+    int nosize = !strcmp(mode, "pushnosize");
     uint32_t div = fmt_mode && argc > 5 ? (uint32_t)atoi(argv[5]) : 1u;
     uint32_t fmt = fmt_mode && argc > 6 ? (uint32_t)atoi(argv[6]) : 0u;
     int noseek = fmt_mode && argc > 7 && !strcmp(argv[7], "noseek");
@@ -372,20 +496,45 @@ int aar_main(int argc, char **argv)
     if (!strcmp(mode, "audio") || !strcmp(mode, "audioctl"))
         return run_audio(&s, argv[1], ref_len, seek_ms, !strcmp(mode, "audioctl"));
 
-    strcpy((char *)ctl + AMB_CTL_REQ(gran), argv[1]);
-    {
-        uint32_t o[8] = { AMB_C_OPEN, (uint32_t)strlen(argv[1]), 0,
-                          !strcmp(mode, "fallback") ? AMB_OPEN_AUDIO : fmt_mode ? AMB_OPEN_FORMAT : 0u,
-                          div, fmt, 0, 0 };
-        q_put(&to_app, o);
+    push_on = !strncmp(mode, "push", 4);
+    push_slow = !strcmp(mode, "pushslow");
+    if (push_on) {
+        /* the bytes from the "server", from offset 0, the input count left
+         * somewhere odd so the counts wrap the ring unevenly */
+        file = load(argv[1], &file_len);
+        if (!file) {
+            printf("FAIL: no %s\n", argv[1]);
+            return 1;
+        }
+        p_cnt = 0xfffff123u;
+        p_start = p_cnt;
+        set_in_w(p_cnt);
+        /* as after an earlier track: the app's read count a little behind
+         * (it never reads the rest of that track's bytes) */
+        *(volatile uint32_t *)(ctl + AMB_CTL_IN_R(gran)) = amb_be32(p_cnt - 1000u);
+        {
+            uint32_t o[8] = { AMB_C_OPEN, 0, 0, AMB_OPEN_PUSH, 0, 0, p_cnt, nosize ? 0u : file_len };
+            q_put(&to_app, o);
+        }
+        printf("push: %u bytes%s%s\n", file_len, push_slow ? ", slowly" : "",
+               nosize ? ", size not given" : "");
+    } else {
+        strcpy((char *)ctl + AMB_CTL_REQ(gran), argv[1]);
+        {
+            uint32_t o[8] = { AMB_C_OPEN, (uint32_t)strlen(argv[1]), 0,
+                              !strcmp(mode, "fallback") ? AMB_OPEN_AUDIO : fmt_mode ? AMB_OPEN_FORMAT : 0u,
+                              div, fmt, 0, 0 };
+            q_put(&to_app, o);
+        }
     }
 
     while (!ended || r != final) {
+        push_pump();
         if (svc_step(&s, &idle)) {
             printf("FAIL: QUIT?\n");
             return 1;
         }
-        while (q_get(&to_client, m) == 1) {
+        while (client_get(m) == 1) {
             switch (m[0]) {
             case AMB_A_OPENED:
                 if (m[1]) {
@@ -413,6 +562,10 @@ int aar_main(int argc, char **argv)
                 opened = 1;
                 break;
             case AMB_A_SEEKED:
+                if ((int)m[1] == AMB_E_ABORT) {
+                    printf("FAIL: SEEKED aborted\n");
+                    return 1;
+                }
                 reached = m[2];
                 printf("SEEKED: status %d, reached %u ms, start %u\n", (int)m[1], m[2], m[7]);
                 if (m[7] < r || m[7] % fb) {
@@ -466,7 +619,10 @@ int aar_main(int argc, char **argv)
             r += n;
             set_r(r);
             if (!seeked && !noseek && rate && before >= 3u * rate * fb) {
-                csend(AMB_C_SEEK, seek_ms, 0);
+                if (push_slow)
+                    seek_in_wait = seek_ms + 1u;   /* the next wait sends it */
+                else
+                    csend(AMB_C_SEEK, seek_ms, 0);
                 seeking = 1;
             }
         }
@@ -500,6 +656,10 @@ int aar_main(int argc, char **argv)
         printf("PASS\n");
         return 0;
     }
+
+    if (push_on)
+        printf("push: %u NEEDs, %u segments; the app waited %u times, %u ended by a message\n",
+               p_needs, p_seg + 1u, s.push_waits, s.push_aborts);
 
     /* Before the seek: a prefix of the reference. */
     if (before > ref_len || memcmp(before_buf, ref, before)) {
@@ -554,7 +714,7 @@ int aar_main(int argc, char **argv)
 
     csend(AMB_C_CLOSE, 0, 0);
     svc_step(&s, &idle);
-    if (q_get(&to_client, m) != 1 || m[0] != AMB_A_CLOSED) {
+    if (client_get(m) != 1 || m[0] != AMB_A_CLOSED) {
         printf("FAIL: no CLOSED\n");
         return 1;
     }
