@@ -65,7 +65,7 @@ struct GfxBase *GfxBase;
 struct IntuitionBase *IntuitionBase;
 struct Device *TimerBase;
 
-static const char version[] __attribute__((used)) = "$VER: AmbAudioTest 0.5 (30.12.2026)";
+static const char version[] __attribute__((used)) = "$VER: AmbAudioTest 0.6 (31.12.2026)";
 
 #define TEMPLATE "APP/A,FILE/A,TO/K,SEEK/K/N,AFTER/K/N,PLAY/S,UNIT/K/N,CARD/S,AX/K,VOLUME/K/N,PAUSEAT/K/N," \
                  "DIV/K/N,MONO/S,BITS/K/N"
@@ -536,12 +536,15 @@ static int ax_probe(char *drv, ULONG len)
 {
     struct MsgPort *port;
     struct AHIRequest *io;
-    struct AHIAudioCtrl *ctrl;
     struct TagItem t[3];
     int ax = 0;
     char low[64];
     ULONG i;
 
+    /* AHI's mode database only: AHI_DEFAULT_ID is the Music unit's mode.
+     * (0.5 allocated audio to ask, which failed on a Paula mode that plays,
+     * Brian's A3000, 31 Dec 2026, and would take a driver whose card is
+     * missing for real) */
     drv[0] = 0;
     if (!(port = CreateMsgPort()))
         return 0;
@@ -549,22 +552,13 @@ static int ax_probe(char *drv, ULONG len)
         io->ahir_Version = 4;
         if (!OpenDevice((CONST_STRPTR)AHINAME, AHI_NO_UNIT, (struct IORequest *)io, 0)) {
             struct Library *AHIBase = (struct Library *)io->ahir_Std.io_Device;
-            t[0].ti_Tag = AHIA_AudioID;
-            t[0].ti_Data = AHI_DEFAULT_ID;
-            t[1].ti_Tag = AHIA_MixFreq;
-            t[1].ti_Data = AHI_DEFAULT_FREQ;
+            t[0].ti_Tag = AHIDB_Driver;
+            t[0].ti_Data = (ULONG)drv;
+            t[1].ti_Tag = AHIDB_BufferLen;
+            t[1].ti_Data = len;
             t[2].ti_Tag = TAG_DONE;
-            if ((ctrl = AHI_AllocAudioA(t))) {
-                t[0].ti_Tag = AHIDB_Driver;
-                t[0].ti_Data = (ULONG)drv;
-                t[1].ti_Tag = AHIDB_BufferLen;
-                t[1].ti_Data = len;
-                t[2].ti_Tag = TAG_DONE;
-                if (!AHI_GetAudioAttrsA(AHI_INVALID_ID, ctrl, t))
-                    strcpy(drv, "?");
-                AHI_FreeAudio(ctrl);
-            } else
-                strcpy(drv, "(AHI_AllocAudio failed)");
+            if (!AHI_GetAudioAttrsA(AHI_DEFAULT_ID, NULL, t))
+                strcpy(drv, "(no mode set for AHI's Music unit)");
             CloseDevice((struct IORequest *)io);
         }
         DeleteIORequest((struct IORequest *)io);
