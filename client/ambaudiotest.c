@@ -3,7 +3,7 @@
  *
  *   AmbAudioTest APP=ambaudio.elf FILE=MUSIC:song.m4a [TO=RAM:out.raw]
  *                [SEEK=ms [AFTER=ms]] [PLAY] [UNIT=n]
- *                [CARD [VOLUME=percent] [PAUSEAT=ms]]
+ *                [CARD [AX=FORCE] [VOLUME=percent] [PAUSEAT=ms]]
  *                [DIV=2|4] [MONO] [BITS=8]
  *
  * Loads the AAR app in service mode, serves its file requests with aar_serve,
@@ -17,6 +17,10 @@
  *     when the card grants the track's rate (firmware from 573ef07 grants 22.05,
  *     44.1 and 48 kHz); otherwise the track falls back to the ring and is read
  *     as above. VOLUME sets the app's volume, PAUSEAT pauses for 2 s there.
+ *     Only on a ZZ9000AX: CARD is refused unless AHI's default mode is the
+ *     zz9000ax driver's (AX=FORCE tries anyway). The runtime grants the route
+ *     on a card without an AX and nothing plays (zz9000-firmware#596), so CARD
+ *     also gives up when nothing has played for 3 s.
  *   - DIV, MONO, BITS=8: the ring's format (protocol 3): the rate halved (2)
  *     or quartered (4) on the ARM, one channel, 8-bit samples, as Ambiance
  *     would ask for Paula. PLAY then hands AHI that format; TO writes it.
@@ -39,6 +43,7 @@
 #include <exec/memory.h>
 #include <exec/tasks.h>
 #include <devices/ahi.h>
+#include <proto/ahi.h>
 #include <devices/timer.h>
 #include <dos/dos.h>
 #include <dos/rdargs.h>
@@ -60,11 +65,11 @@ struct GfxBase *GfxBase;
 struct IntuitionBase *IntuitionBase;
 struct Device *TimerBase;
 
-static const char version[] __attribute__((used)) = "$VER: AmbAudioTest 0.4 (13.12.2026)";
+static const char version[] __attribute__((used)) = "$VER: AmbAudioTest 0.6 (31.12.2026)";
 
-#define TEMPLATE "APP/A,FILE/A,TO/K,SEEK/K/N,AFTER/K/N,PLAY/S,UNIT/K/N,CARD/S,VOLUME/K/N,PAUSEAT/K/N," \
+#define TEMPLATE "APP/A,FILE/A,TO/K,SEEK/K/N,AFTER/K/N,PLAY/S,UNIT/K/N,CARD/S,AX/K,VOLUME/K/N,PAUSEAT/K/N," \
                  "DIV/K/N,MONO/S,BITS/K/N"
-enum { A_APP, A_FILE, A_TO, A_SEEK, A_AFTER, A_PLAY, A_UNIT, A_CARD, A_VOLUME, A_PAUSEAT,
+enum { A_APP, A_FILE, A_TO, A_SEEK, A_AFTER, A_PLAY, A_UNIT, A_CARD, A_AX, A_VOLUME, A_PAUSEAT,
        A_DIV, A_MONO, A_BITS, A_COUNT };
 
 /* ---- time ----------------------------------------------------------------------- */
@@ -525,6 +530,47 @@ static void follow_history(client *c)
     c->h_us += now_us() - t0;
 }
 
+/* Is AHI's default mode (the Music unit's) played by the ZZ9000AX? Its
+ * driver's name, from a moment's AHI_AllocAudio; drv gets it ("" none). */
+static int ax_probe(char *drv, ULONG len)
+{
+    struct MsgPort *port;
+    struct AHIRequest *io;
+    struct TagItem t[3];
+    int ax = 0;
+    char low[64];
+    ULONG i;
+
+    /* AHI's mode database only: AHI_DEFAULT_ID is the Music unit's mode.
+     * (0.5 allocated audio to ask, which failed on a Paula mode that plays,
+     * Brian's A3000, 31 Dec 2026, and would take a driver whose card is
+     * missing for real) */
+    drv[0] = 0;
+    if (!(port = CreateMsgPort()))
+        return 0;
+    if ((io = (struct AHIRequest *)CreateIORequest(port, sizeof(struct AHIRequest)))) {
+        io->ahir_Version = 4;
+        if (!OpenDevice((CONST_STRPTR)AHINAME, AHI_NO_UNIT, (struct IORequest *)io, 0)) {
+            struct Library *AHIBase = (struct Library *)io->ahir_Std.io_Device;
+            t[0].ti_Tag = AHIDB_Driver;
+            t[0].ti_Data = (ULONG)drv;
+            t[1].ti_Tag = AHIDB_BufferLen;
+            t[1].ti_Data = len;
+            t[2].ti_Tag = TAG_DONE;
+            if (!AHI_GetAudioAttrsA(AHI_DEFAULT_ID, NULL, t))
+                strcpy(drv, "(no mode set for AHI's Music unit)");
+            CloseDevice((struct IORequest *)io);
+        }
+        DeleteIORequest((struct IORequest *)io);
+    }
+    DeleteMsgPort(port);
+    for (i = 0; i + 1 < sizeof low && drv[i]; i++)
+        low[i] = (char)(drv[i] >= 'A' && drv[i] <= 'Z' ? drv[i] + 32 : drv[i]);
+    low[i] = 0;
+    ax = strstr(low, "zz9000ax") != NULL;
+    return ax;
+}
+
 static int stack_ok(void)
 {
     struct Task *task = FindTask(NULL);
@@ -547,6 +593,8 @@ int main(void)
     ULONG volume = 100, pause_at = 0, div = 1, fmt = 0;
     int play, card, want_seek = 0, sent_seek = 0, code = 20, quit_sent = 0, pause_state = 0;
     unsigned long long t_pause = 0;
+    unsigned long long t_moved = 0;     /* CARD: when the played count last moved */
+    ULONG last_r = 0;
     unsigned long long t_start = 0;
     LONG rc;
 
@@ -557,6 +605,18 @@ int main(void)
         return 10;
     }
     card = args[A_CARD] != 0;
+    if (card) {
+        char drv[64];
+        int ax = ax_probe(drv, sizeof drv);
+        printf("AHI's default mode: driver %s: %s\n", drv[0] ? drv : "(none)",
+               ax ? "the ZZ9000AX" : "not the ZZ9000AX");
+        if (!ax && !(args[A_AX] && !strcmp((char *)args[A_AX], "FORCE"))) {
+            puts("AmbAudioTest: CARD plays on the ZZ9000AX, and AHI isn't using one here "
+                 "(AX=FORCE tries anyway).");
+            FreeArgs(rd);
+            return 5;
+        }
+    }
     play = args[A_PLAY] != 0 && !card;
     if (args[A_VOLUME])
         volume = *(ULONG *)args[A_VOLUME];
@@ -699,6 +759,19 @@ int main(void)
                 if (c.route == AMB_ROUTE_AUDIO) {
                     follow_audio(&c);
                     follow_history(&c);
+                    {
+                        /* nothing played for 3 s (not paused): no AX, or it stopped */
+                        unsigned long long tn = now_us();
+                        if (!t_moved || c.copied != last_r || pause_state == 1) {
+                            t_moved = tn;
+                            last_r = c.copied;
+                        } else if (tn - t_moved >= 3000000ULL && !c.ended) {
+                            printf("card: nothing played for 3 s at %lu ms: no ZZ9000AX playing it; "
+                                   "stopping\n", (unsigned long)played_ms);
+                            aar_serve_stop(s);
+                            t_moved = tn;
+                        }
+                    }
                     if (!c.t_first && c.copied)
                         c.t_first = now_us();
                     if (pause_at && pause_state == 0 && played_ms >= pause_at) {
