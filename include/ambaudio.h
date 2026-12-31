@@ -13,7 +13,7 @@
 
 #include <stdint.h>
 
-#define AMB_PROTO_VERSION 4u
+#define AMB_PROTO_VERSION 5u
 
 /*
  * Overview
@@ -115,6 +115,39 @@
  * (each must be >= W - AMB_HIST_FRAMES), then read W again: if
  * W' - AMB_HIST_FRAMES > R - n, frames were overwritten while copying; take
  * them again. R is updated whenever the write count is, so they agree.
+ *
+ * Push mode (version 5): the file's bytes from the client
+ * --------------------------------------------------------
+ * For a file the app cannot open itself (a server's track fetched over
+ * HTTP by the client), OPEN with AMB_OPEN_PUSH: the request area is not
+ * used (word 1 is 0); word 6 is the input write count at which the file's
+ * first byte will be, word 7 the file's size in bytes (0 unknown: then only
+ * ADTS opens). The client then writes the file's bytes into the input ring
+ * (ctl offset AMB_CTL_IN_RING(G), AMB_IN_BYTES), with free-running counts
+ * as the PCM ring's: the client's write count at AMB_CTL_IN_W(G), the
+ * app's read count at AMB_CTL_IN_R(G). The client never lets write - read
+ * exceed AMB_IN_BYTES, taking as the read count the later of the app's and
+ * the count it last gave a segment's start at (OPEN's word 6, PUSH_AT's
+ * word 3): until the app has taken that message its read count is still
+ * the old segment's, whose bytes it will not read.
+ *
+ * The bytes are a segment: the byte at count c is the file's byte at
+ * offset + (c - start). When the app needs bytes from another offset (an
+ * MP4 whose index is at the end, a seek, or going back), it sends
+ * AMB_A_NEED with a new segment number and the offset. The client stops
+ * what it was fetching, fetches from that offset (an HTTP Range request),
+ * and answers AMB_C_PUSH_AT with the segment number, the offset and the
+ * write count at which that offset's byte will be; the app drops whatever
+ * came before that count. When a segment's bytes end (the end of the file,
+ * or a failed fetch), the client sends AMB_C_PUSH_END with the segment
+ * number, the write count after its last byte and a status (0, or an
+ * AAR_E_* code).
+ *
+ * While it waits for bytes the app still answers PAUSE, VOLUME and STATS;
+ * an OPEN, SEEK, CLOSE or QUIT that comes meanwhile ends the wait (an
+ * OPENED or SEEKED for the interrupted one says AMB_E_ABORT) and is then
+ * carried out. Without AMB_OPEN_PUSH nothing changes from version 4; the
+ * input ring and its counts are unused.
  */
 
 /* Shared layout */
@@ -139,6 +172,13 @@
 #define AMB_HIST_RATE      12u
 #define AMB_HIST_PCM       16u           /* then AMB_HIST_FRAMES S16BE stereo frames */
 #define AMB_HIST_BYTES     (AMB_HIST_PCM + AMB_HIST_FRAMES * AMB_FRAME_BYTES)
+/* push mode (version 5): after the history, each on its own granule */
+#define AMB_CTL_IN(g)      (4u * (g) + ((AMB_HIST_BYTES + (g) - 1u) / (g)) * (g))
+#define AMB_CTL_IN_W(g)    AMB_CTL_IN(g)               /* input write count (client) */
+#define AMB_CTL_IN_R(g)    (AMB_CTL_IN(g) + (g))       /* input read count (app) */
+#define AMB_CTL_IN_RING(g) (AMB_CTL_IN(g) + 2u * (g))  /* the input ring */
+#define AMB_IN_BYTES       (256u * 1024u)
+#define AMB_CTL_BYTES(g)   (AMB_CTL_IN_RING(g) + AMB_IN_BYTES)  /* the ctl block (version 5) */
 
 /* Message words: 8 big-endian uint32. Word 0 is the type. */
 #define AMB_W_TYPE 0
@@ -152,9 +192,13 @@
 #define AMB_C_STATS  0x05u /* answered with AMB_A_STATS */
 #define AMB_C_PAUSE  0x06u /* w1 1 pause, 0 resume (audio route; the ring route ignores it) */
 #define AMB_C_VOLUME 0x07u /* w1 0..65536, 65536 unity (audio route; the ring route ignores it) */
+#define AMB_C_PUSH_AT  0x08u /* w1 segment, w2 offset, w3 input count of that offset's byte (version 5) */
+#define AMB_C_PUSH_END 0x09u /* w1 segment, w2 input count after its last byte, w3 status (version 5) */
 
 #define AMB_OPEN_AUDIO  0x1u /* OPEN flag: play through AAR's audio group when it grants the rate */
 #define AMB_OPEN_FORMAT 0x2u /* OPEN flag: words 4 and 5 set the ring's rate and format (version 3) */
+#define AMB_OPEN_PUSH   0x4u /* OPEN flag: the client pushes the file's bytes; w6 input count
+                                of its first byte, w7 its size (0 unknown) (version 5) */
 
 /* The ring's format (OPEN word 5, version 3) */
 #define AMB_FMT_MONO 0x1u   /* one channel: (left + right) / 2 */
@@ -176,6 +220,7 @@
                               w4 ring bytes filled, w5 heap KiB,
                               w6 audio-route underruns */
 #define AMB_A_LOG    0x47u /* w1..w7: up to 28 bytes of text (debugging) */
+#define AMB_A_NEED   0x48u /* w1 segment (one more than the last), w2 offset (version 5) */
 
 /* OPENED word 6 */
 #define AMB_ROUTE_RING  0u  /* the PCM ring, read by the client */
@@ -201,5 +246,6 @@
 #define AMB_E_DECODE   -102 /* the decoder gave up */
 #define AMB_E_STATE    -103 /* no track */
 #define AMB_E_RATE     -104 /* the audio group did not grant the track's rate */
+#define AMB_E_ABORT    -105 /* push mode: a message ended the wait for bytes (version 5) */
 
 #endif /* AMBAUDIO_H */

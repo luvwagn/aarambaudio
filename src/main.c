@@ -22,7 +22,7 @@
 /* 1 MiB stack, 8 MiB heap at start; the audio group is used when there. */
 AAR_NOTE(0, 8, 0, AAR_GROUP_AUDIO)
 
-#define AMB_VERSION "0.4"
+#define AMB_VERSION "0.5"
 
 /* ---- service mode ------------------------------------------------------------------ */
 
@@ -48,7 +48,13 @@ static int msg_poll(uint32_t w[8])
     return 1;
 }
 
-static const svc_ops aar_ops = { msg_send, msg_poll };
+static int msg_wait(uint32_t us)
+{
+    /* a message, or the time (the input ring is polled); stop: AAR_E_IO */
+    return aar_msg_wait(us) == AAR_E_IO || aar_should_stop();
+}
+
+static const svc_ops aar_ops = { msg_send, msg_poll, msg_wait };
 
 static int serve(void)
 {

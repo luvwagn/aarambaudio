@@ -7,8 +7,9 @@ ZZ9000's firmware does not, for [Ambiance](https://github.com/luvwagn/Ambiance).
 The 68k only opens files and plays the decoded PCM; the decoding runs on the
 card's Cortex-A9.
 
-Status: **prototype 0.4** (13 Dec 2026). AAC only. Tested on the PC (AAR's SDL
-host runner) and under QEMU; not yet run on a real ZZ9000. Built against AAR
+Status: **prototype 0.5** (30 Dec 2026). AAC only. Tested on the PC (AAR's SDL
+host runner) and under QEMU; 0.4 ran on a real ZZ9000 (Zorro III, A3000) on
+30 Dec 2026. Built against AAR
 `c89a1f4`, the commit ZZ9000 firmware v3.0.0-rc2 pins (AAR API 0.6).
 
 | Codec | Containers | Decoder |
@@ -38,6 +39,11 @@ downmixed by FAAD2), unless the client asks for another format on the ring
     - Frame *k* of the ring is frame *k × divisor* of the track, so positions are the same arithmetic at the divided rate. The filter's tail is flushed at the end.
     - **Mono** is (left + right) / 2. **8-bit** is the 16-bit sample shifted right by 8, as Ambiance makes Paula's 8 bits.
     - On the audio-group route the format is ignored: the track plays at its own rate.
+  - **Push mode** (protocol 5): with `AMB_OPEN_PUSH`, the client supplies the file's bytes itself, for a track it fetches over the network (a Plex or Jellyfin server's file, by HTTP). The bytes come through a 256 KiB input ring in the control block, with free-running counts as the PCM ring's.
+    - When the app needs bytes from elsewhere (an MP4 with its index at the end, a seek, going back), it sends `NEED` with a new segment number and the offset. The client fetches from there (an HTTP Range request) and answers `PUSH_AT` with the count where that offset's byte will be. Bytes ahead of where they are going (up to 192 KiB) are waited for, not asked for again.
+    - `PUSH_END` says where a segment's bytes end (the end of the file, or a failed fetch, with its status).
+    - While the app waits for bytes it still answers `PAUSE`, `VOLUME` and `STATS`. An `OPEN`, `SEEK`, `CLOSE` or `QUIT` ends the wait (the interrupted `OPENED` or `SEEKED` says `AMB_E_ABORT`) and is then carried out.
+    - The file's size comes with `OPEN` (an MP4 needs it; ADTS plays without).
 - **Command line**: `ambaudio IN [OUT] [--wav]` decodes a whole file and prints how fast. Without OUT it only times the decoding, so on the card, with `aar-run`, it is a benchmark.
 
 ## Building
@@ -92,6 +98,7 @@ make test AAR_SDK=~/aar
   - `tests/host/half_test.c` checks the filter on its own. It gives exactly ceil(L/2) frames (ceil(ceil(L/2)/2) at 4), the same output whatever the input's pieces, an impulse at frame 2k centred on frame k, and unity gain at 0 Hz. Tones in the passband keep their level, with the error 94–98 dB down. Tones that would fold back are 88–121 dB down.
   - `svc_test ... format DIV FMT` reads the ring at /2 and /4, mono and 8-bit, to the end and across a seek. `tests/fmtcheck.py` compares the result with numpy's own filtering of the straight decode, using the taps read from `half.c`: within one step, about 99.8% exact. The seek's frames are found from the frame the seek reached, and run to the end.
   - A divisor of 3 is refused.
+- **Push mode** (protocol 5): `svc_test ... push` plays the file as a server's bytes, the simulated client a network that gives uneven pieces and answers `NEED` from the offset asked. Moov at the end (`tests/moovend.py` makes such a file: some FFmpeg builds put it first anyway) is asked for from the end and then from the data again; a seek forward, a seek back, ADTS (whose seek counts frames from the start, so asks for offset 0) and 5.1 all equal the straight decode, as in the service test. `pushslow` gives few bytes, seldom: the app waits for them over a thousand times, and the seek comes during a wait and ends it. ADTS plays without a size; a cut file ends cleanly.
 - **Broken and foreign files** fail with a status, not a crash.
 
 The A32 code was also run under `qemu-arm` (`tests/qemu`, a stand-in for the AAR
@@ -134,7 +141,7 @@ AmbAudioTest prints:
 - **Gapless playback:** the encoder delay (iTunSMPB or edit lists) is not trimmed.
 - **ADTS has no index:** a seek counts frames from the start.
 - **No HE-AAC test file:** FFmpeg's encoder makes only AAC-LC.
-- **A push mode for network streams** (Jellyfin direct play), and ALAC, Opus and tracker modules.
+- **ALAC, Opus and tracker modules.**
 
 ## Licence
 

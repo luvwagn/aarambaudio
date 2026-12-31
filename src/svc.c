@@ -72,6 +72,81 @@ static void publish_count(svc *s)
     aar_publish((const void *)w, 4);
 }
 
+/* ---- push mode (version 5) ---------------------------------------------------------- */
+
+static void push_need(void *ctx, uint32_t seg, int64_t off)
+{
+    svc *s = (svc *)ctx;
+
+    send(s, AMB_A_NEED, seg, (uint32_t)off, 0, 0, 0, 0, 0);
+}
+
+/* PUSH_AT and PUSH_END: for the segment asked for, else stale. */
+static void push_msg(svc *s, const uint32_t *m)
+{
+    amb_push *p = &s->push;
+
+    if (m[1] != p->seg)
+        return;
+    if (m[0] == AMB_C_PUSH_AT && p->waiting) {
+        p->seg_off = (int64_t)m[2];
+        p->seg_cnt = m[3];
+        p->r = m[3];        /* what came before is the old segment's */
+        __atomic_store_n(p->in_r, amb_be32(p->r), __ATOMIC_RELEASE);
+        aar_publish((const void *)p->in_r, 4);
+        p->waiting = 0;
+        p->ended = 0;
+    } else if (m[0] == AMB_C_PUSH_END && !p->waiting) {
+        p->ended = 1;
+        p->end_cnt = m[2];
+        p->end_rc = (int)m[3];
+    }
+}
+
+static int do_message(svc *s, const uint32_t *m);
+static void audio_position(svc *s);
+
+/* The io's wait for bytes: answers what can be answered meanwhile; a
+ * message that changes the track ends the wait (kept for svc_step). */
+static int push_wait(void *ctx)
+{
+    svc *s = (svc *)ctx;
+    uint32_t m[8];
+
+    if (s->stashed)
+        return AMB_E_ABORT;
+    s->push_waits++;
+    flush_outbox(s);
+    if (s->aud_track)
+        audio_position(s);
+    while (s->ops->poll(m) == 1) {
+        switch (m[0]) {
+        case AMB_C_PUSH_AT:
+        case AMB_C_PUSH_END:
+            push_msg(s, m);
+            return 0;           /* look again */
+        case AMB_C_PAUSE:
+        case AMB_C_VOLUME:
+        case AMB_C_STATS:
+            do_message(s, m);
+            break;
+        default:
+            memcpy(s->stash, m, sizeof s->stash);
+            s->stashed = 1;
+            s->push_aborts++;
+            return AMB_E_ABORT;
+        }
+    }
+    if (s->ops->wait && s->ops->wait(2000u)) {
+        /* the app is to stop: as a QUIT */
+        memset(s->stash, 0, sizeof s->stash);
+        s->stash[0] = AMB_C_QUIT;
+        s->stashed = 1;
+        return AMB_E_ABORT;
+    }
+    return 0;
+}
+
 int svc_init(svc *s, const svc_ops *ops)
 {
     aar_info info;
@@ -92,7 +167,7 @@ int svc_init(svc *s, const svc_ops *ops)
      * area and the tap (the ZZ9000's 4 KiB already is) */
     while (s->granule < AMB_TAP_BYTES || s->granule < AMB_REQ_BYTES)
         s->granule *= 2u;   /* still a multiple of the runtime's granule */
-    tap = 4u * s->granule + (AMB_HIST_BYTES + s->granule - 1) / s->granule * s->granule;
+    tap = AMB_CTL_BYTES(s->granule);   /* with push mode's input ring (version 5) */
     rc = aar_shared_alloc(tap, s->granule, 0, &s->ctl);
     if (rc != AAR_OK)
         return rc;
@@ -107,6 +182,12 @@ int svc_init(svc *s, const svc_ops *ops)
         amb_be32(AMB_HIST_FRAMES);
     aar_publish(s->ctl.ptr, s->ctl.bytes);
     aar_publish(s->ring.ptr, SVC_RING_BYTES);
+    s->push.ring = (volatile uint8_t *)s->ctl.ptr + AMB_CTL_IN_RING(s->granule);
+    s->push.in_w = ctl_word(s, AMB_CTL_IN_W(s->granule));
+    s->push.in_r = ctl_word(s, AMB_CTL_IN_R(s->granule));
+    s->push.wait = push_wait;
+    s->push.need = push_need;
+    s->push.ctx = s;
     send(s, AMB_A_HELLO, AMB_PROTO_VERSION, s->ctl.haddr, (uint32_t)s->ctl.bytes, s->granule,
          s->ring.haddr, SVC_RING_BYTES, 1u << AMB_CODEC_AAC);
     return 0;
@@ -351,6 +432,8 @@ static void do_open(svc *s, const uint32_t *m)
         s->div = m[4] ? m[4] : 1u;
         s->fmt = m[5];
     }
+    if ((m[3] & AMB_OPEN_PUSH))
+        len = 0;            /* no path: the bytes come from the client */
     if (len >= AMB_REQ_BYTES || (s->div != 1u && s->div != 2u && s->div != 4u) ||
         (s->fmt & ~(AMB_FMT_MONO | AMB_FMT_S8))) {
         s->div = 1;
@@ -374,7 +457,21 @@ static void do_open(svc *s, const uint32_t *m)
         send(s, AMB_A_OPENED, (uint32_t)AAR_E_NOMEM, 0, 0, 0, 0, 0, s->w);
         return;
     }
-    rc = track_open(s->track, path);
+    if (m[3] & AMB_OPEN_PUSH) {
+        amb_push *p = &s->push;
+        p->r = m[6];
+        p->seg = 0;
+        p->seg_cnt = m[6];
+        p->seg_off = 0;
+        p->waiting = 0;
+        p->ended = 0;
+        p->end_rc = 0;
+        __atomic_store_n(p->in_r, amb_be32(p->r), __ATOMIC_RELEASE);
+        aar_publish((const void *)p->in_r, 4);
+        rc = track_open_push(s->track, p, (int64_t)m[7]);
+    } else {
+        rc = track_open(s->track, path);
+    }
     if (rc) {
         free(s->track);
         s->track = 0;
@@ -404,8 +501,11 @@ static void do_open(svc *s, const uint32_t *m)
         s->w += frame_bytes(s) - s->w % frame_bytes(s);
         publish_count(s);
     }
-    if (m[2])
-        track_seek(s->track, m[2], &reached);
+    if (m[2] && track_seek(s->track, m[2], &reached) == AMB_E_ABORT) {
+        end_track(s);       /* a message came while it waited for the bytes */
+        send(s, AMB_A_OPENED, (uint32_t)AMB_E_ABORT, 0, 0, 0, 0, 0, s->w);
+        return;
+    }
     send(s, AMB_A_OPENED, 0, s->track->rate / s->div,
          (m[3] & AMB_OPEN_FORMAT) ? (s->track->channels & 0xffu) | s->track->rate << 8
                                   : s->track->channels,
@@ -459,6 +559,10 @@ static int do_message(svc *s, const uint32_t *m)
         break;
     case AMB_C_VOLUME:
         s->volume = m[1] > 65536u ? 65536u : m[1];
+        break;
+    case AMB_C_PUSH_AT:
+    case AMB_C_PUSH_END:
+        push_msg(s, m);
         break;
     case AMB_C_STATS: {
         aar_heap_info hi;
@@ -554,6 +658,13 @@ int svc_step(svc *s, uint32_t *idle_us)
     int got, n = 0;
 
     flush_outbox(s);
+    while (s->stashed) {
+        /* what ended a wait for bytes (push mode) */
+        memcpy(m, s->stash, sizeof m);
+        s->stashed = 0;
+        if (do_message(s, m))
+            return 1;
+    }
     while (n++ < 8 && (got = s->ops->poll(m)) == 1)
         if (do_message(s, m))
             return 1;
@@ -587,6 +698,12 @@ int svc_step(svc *s, uint32_t *idle_us)
         uint32_t frames = 0;
         uint64_t t0 = aar_time_us();
         int rc = track_decode(s->track, &pcm, &frames);
+        if (rc == AMB_E_ABORT) {
+            /* a message came while it waited for bytes: that first */
+            s->decode_us += aar_time_us() - t0;
+            *idle_us = 0;
+            return 0;
+        }
         if (!rc && frames && !s->aud_track && s->div > 1u) {
             s->audio_frames += frames;      /* the track's own frames */
             frames = conv_push(s->conv, pcm, frames, &pcm);
