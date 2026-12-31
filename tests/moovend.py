@@ -10,9 +10,15 @@ data = open(sys.argv[1], 'rb').read()
 boxes, i = [], 0
 while i + 8 <= len(data):
     n, t = struct.unpack('>I4s', data[i:i + 8])
-    boxes.append((t, data[i:i + n]))
+    boxes.append((t, data[i:i + n], i))
     i += n
-moov = [b for t, b in boxes if t == b'moov'][0]
+moov_at = [o for t, b, o in boxes if t == b'moov'][0]
+mdat_at = [o for t, b, o in boxes if t == b'mdat'][0]
+if moov_at > mdat_at:
+    # already at the end (an FFmpeg that writes it there, as the CI's does)
+    open(sys.argv[2], 'wb').write(data)
+    sys.exit(0)
+moov = [b for t, b, o in boxes if t == b'moov'][0]
 shift = len(moov)
 moov = bytearray(moov)
 
@@ -35,5 +41,5 @@ def fix(buf, start, end):
         j += n
 
 fix(moov, 8, len(moov))
-out = b''.join(b for t, b in boxes if t != b'moov') + bytes(moov)
+out = b''.join(b for t, b, o in boxes if t != b'moov') + bytes(moov)
 open(sys.argv[2], 'wb').write(out)
