@@ -142,6 +142,7 @@ for c in "lc44npend.m4a push 9000" "lc44np.m4a push 9000" "lc48np.aac push 9000"
     fi
 done
 printf '%-16s %-11s %-5s ' "cut.m4a" "push" ""
+[ -f raw_lc44s_fast.raw ] || "$H/ambaudio" --headless --root . -- lc44s_fast.m4a raw_lc44s_fast.raw >/dev/null 2>&1
 head -c 100000 lc44s_fast.m4a > cut.m4a
 out=$("$H/svc_test" --headless --root . -- cut.m4a raw_lc44s_fast.raw 0 push 2>&1 || true)
 if printf '%s\n' "$out" | grep -q 'END: status\|OPENED status'; then
