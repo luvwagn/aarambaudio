@@ -1,9 +1,10 @@
 /*
- * ambaudio: AAC tracks (AAC-LC, HE-AAC v1 and v2) through FAAD2, from MP4/M4A
- * files or raw ADTS (.aac) files.
+ * ambaudio: AAC tracks (AAC-LC, HE-AAC v1 and v2) through FAAD2's interface
+ * (libfaad3 behind it: faad3_neaac.c), from MP4/M4A files or raw ADTS (.aac)
+ * files.
  *
- * This file is MIT; it links FAAD2, which is GPL-2.0-or-later, so the app as
- * a whole is distributed under the GPL (see the README).
+ * This file is MIT; the app as a whole is distributed under the GPL (see the
+ * README).
  *
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Brian King

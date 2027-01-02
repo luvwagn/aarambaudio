@@ -22,7 +22,7 @@
 /* 1 MiB stack, 8 MiB heap at start; the audio group is used when there. */
 AAR_NOTE(0, 8, 0, AAR_GROUP_AUDIO)
 
-#define AMB_VERSION "0.5"
+#define AMB_VERSION "0.6"
 
 /* ---- service mode ------------------------------------------------------------------ */
 
@@ -133,7 +133,7 @@ static int decode_file(const char *in, const char *out, int wav)
         printf("ambaudio: %s: cannot decode (%d)\n", in, rc);
         return 20;
     }
-    printf("ambaudio %s (Code from FAAD2 is copyright (c) Nero AG, www.nero.com)\n%s\n  AAC, %lu Hz, %lu ch, %lu ms, %lu bit/s; opened in %lu ms (%lu reads)\n",
+    printf("ambaudio %s (AAC by libfaad3, FAAC's decoder, LGPL-2.1-or-later)\n%s\n  AAC, %lu Hz, %lu ch, %lu ms, %lu bit/s; opened in %lu ms (%lu reads)\n",
            AMB_VERSION, in, (unsigned long)t.rate, (unsigned long)t.channels,
            (unsigned long)t.duration_ms, (unsigned long)t.bitrate,
            (unsigned long)(t_open / 1000u), (unsigned long)t.io.reqs);

@@ -14,16 +14,24 @@ AAR_SYSROOT_A32 ?= /opt/aar-sysroot-a32
 export AAR_SYSROOT_A32
 AAR_PROFILE ?= a32
 
-FAAD := third_party/faad2
-FAAD_SRCS := $(sort $(wildcard $(FAAD)/libfaad/*.c))
+# libfaad3, FAAC's AAC decoder (a git submodule, unchanged: clone with
+# --recursive, or git submodule update --init): AAC-LC and HE-AAC v1/v2,
+# its USAC, DAB and MPEG-D DRC left out. Only the decoder's files are built.
+FAAC := third_party/faac
+ifeq ($(filter client clean,$(MAKECMDGOALS)),)
+ifeq ($(wildcard $(FAAC)/libfaad/decoder.c),)
+$(error $(FAAC) is empty: run git submodule update --init)
+endif
+endif
+FAAD_SRCS := $(addprefix $(FAAC)/libfaad/,decoder.c bits.c asc.c huffman.c syntax.c dequant.c \
+	stereo.c tns.c imdct.c coupling.c sbr.c ps.c sbr_dec_tables.c) \
+	$(addprefix $(FAAC)/common/,fft.c sfb_tables.c sbr_tables.c)
 
 APP := ambaudio
-SRCS := src/main.c src/svc.c src/half.c src/aac.c src/mp4.c src/io.c $(FAAD_SRCS)
+SRCS := src/main.c src/svc.c src/half.c src/aac.c src/mp4.c src/io.c src/faad3_neaac.c $(FAAD_SRCS)
 
-# FAAD2's own build defines these (its CMakeLists.txt).
-FAAD_DEFS := -DHAVE_INTTYPES_H=1 -DHAVE_MEMCPY=1 -DHAVE_STRING_H=1 -DHAVE_STRINGS_H=1 \
-	-DHAVE_SYS_TYPES_H=1 -DHAVE_LRINTF=1 -DAPPLY_DRC -DPACKAGE_VERSION=\"2.11.2\"
-CFLAGS += -Iinclude -Isrc -I$(FAAD)/include -I$(FAAD)/libfaad $(FAAD_DEFS) $(if $(FAST),-ffast-math)
+FAAD_DEFS := -DCOMMON_PREFIX=faad_ -DFAAD_DISABLE_USAC -DFAAD_DISABLE_UNIDRC -DFAAD_DISABLE_DAB
+CFLAGS += -Iinclude -Isrc -I$(FAAC)/include $(FAAD_DEFS) $(if $(FAST),-ffast-math)
 
 .DEFAULT_GOAL := checked
 
@@ -32,8 +40,9 @@ include $(AAR_SDK)/mk/aar.mk
 # A change of flags here rebuilds everything.
 $(APP_OBJS): Makefile
 
-# FAAD2 is built as it is: its warnings are not ours to fix.
-$(OBJ)/third_party/%: AAR_APP_CFLAGS += -w -Wno-error
+# libfaad3 is built as it is (GNU C11, its own headers): its warnings are
+# not ours to fix.
+$(OBJ)/third_party/%: AAR_APP_CFLAGS += -std=gnu11 -w -Wno-error -I$(FAAC)/common -I$(FAAC)/libfaad
 
 checked: $(BUILD)/$(APP).elf
 	python3 $(AAR_SDK)/tools/aar-check $(BUILD)/$(APP).elf
