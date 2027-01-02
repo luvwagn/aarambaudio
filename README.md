@@ -7,17 +7,26 @@ ZZ9000's firmware does not, for [Ambiance](https://github.com/luvwagn/Ambiance).
 The 68k only opens files and plays the decoded PCM; the decoding runs on the
 card's Cortex-A9.
 
-Status: **prototype 0.5** (30 Dec 2026). AAC only. Tested on the PC (AAR's SDL
+Status: **prototype 0.6** (1 Jan 2027). AAC only. Tested on the PC (AAR's SDL
 host runner) and under QEMU; 0.4 ran on a real ZZ9000 (Zorro III, A3000) on
 30 Dec 2026. Built against AAR
 `c89a1f4`, the commit ZZ9000 firmware v3.0.0-rc2 pins (AAR API 0.6).
 
 | Codec | Containers | Decoder |
 |---|---|---|
-| AAC-LC, HE-AAC v1/v2 | MP4/M4A (moov before or after mdat), ADTS (.aac) | FAAD2 2.11.2 |
+| AAC-LC, HE-AAC v1/v2 | MP4/M4A (moov before or after mdat), ADTS (.aac) | libfaad3 (FAAC) |
+
+The decoder is libfaad3, the AAC decoder in FAAC
+([FreewareAdvancedAudio/faac](https://github.com/FreewareAdvancedAudio/faac)),
+a git submodule in `third_party/faac`, unchanged: clone with `--recursive`, or
+run `git submodule update --init`. FAAD2 2.12 is itself now a shim over it.
+`src/faad3_neaac.c` gives `src/aac.c` the part of FAAD2's interface it uses
+(`src/neaacdec.h`); aac.library's ambaacfpu.library (the 68040/68060 decoder
+in Ambiance) uses the same two files and the same FAAC commit, so the card
+and the 680x0 decode AAC with the same code.
 
 Output is stereo S16BE at the source's rate (mono is doubled, 5.1 is
-downmixed by FAAD2), unless the client asks for another format on the ring
+downmixed by libfaad3), unless the client asks for another format on the ring
 (protocol 3, below).
 
 ## Two modes
@@ -83,7 +92,7 @@ make test AAR_SDK=~/aar
 ```
 
 `tests/run.sh` makes AAC files from a synthetic signal (FFmpeg), then checks four things:
-- **The decoding:** each file is decoded and compared with the stock `faad` decoder: bit-exact, for stereo, mono, 5.1, ADTS, and moov at the start or at the end.
+- **The decoding:** each file is decoded and compared with the stock `faad` decoder (FAAD2), for stereo, mono, 5.1, ADTS, and moov at the start or at the end: the same frames as FAAD2 gave in this app, and within 1 step without PNS. The first frame gives no samples, as with FAAD2; for ADTS the `faad` program gives that frame, so there the output is 1024 frames behind it. With PNS the noise is each decoder's own (at least 40 dB from FAAD2's), and so is the 5.1 downmix's level (libfaad3 scales it so it cannot clip).
 - **The service protocol**, with a simulated client in the same process (`tests/host/svc_test.c`):
   - uneven reads;
   - a seek after 3 s, the ring never overrun, counts never backwards;
@@ -113,7 +122,8 @@ gain is expected there; the card's timings of both builds will tell.
 
 Notes:
 - **AAC streams with PNS** (noise substitution) differ after a seek from a straight decode, because PNS fills bands from a random generator. That is expected; the seek tests use files without PNS.
-- **A seek starts a new decoder.** FAAD2's `NeAACDecPostSeekReset` gave one frame of the sample before the one reported.
+- **A seek starts a new decoder.** (FAAD2's `NeAACDecPostSeekReset` gave one frame of the sample before the one reported.)
+- **The `-ffast-math` notes above are from the FAAD2 build** (0.5 and before); the card showed no gain (21.85 against 21.87 times real time), and the exact build is the one shipped.
 
 ## On the card
 
@@ -146,7 +156,7 @@ AmbAudioTest prints:
 ## Licence
 
 The sources in `src/`, `include/`, `client/`, `tests/` and `tools/` are MIT.
-FAAD2 (`third_party/faad2`) is GPL-2.0-or-later, so `ambaudio.elf` as a whole
-is distributed under the GPL-3.0-or-later (`LICENSE.GPL-3`). Code from FAAD2 is
-copyright (c) Nero AG, www.nero.com. The 68k side (Ambiance, AmbAudioTest)
+libfaad3 (`third_party/faac`) is LGPL-2.1-or-later, (c) Nils Schimmelmann and
+the FAAC authors (its `COPYING`). `ambaudio.elf` as a whole is distributed
+under the GPL-3.0-or-later (`LICENSE.GPL-3`), as before. The 68k side (Ambiance, AmbAudioTest)
 only talks to the app through AAR and links none of it.

@@ -1,2 +1,0 @@
-FAAD2 2.11.2 (tag 2.11.2, commit 673a22a) from https://github.com/knik0/faad2.
-libfaad/, include/, COPYING, README and AUTHORS are copied unchanged.

@@ -1,9 +1,10 @@
 /*
- * ambaudio: AAC tracks (AAC-LC, HE-AAC v1 and v2) through FAAD2, from MP4/M4A
- * files or raw ADTS (.aac) files.
+ * ambaudio: AAC tracks (AAC-LC, HE-AAC v1 and v2) through FAAD2's interface
+ * (libfaad3 behind it: faad3_neaac.c), from MP4/M4A files or raw ADTS (.aac)
+ * files.
  *
- * This file is MIT; it links FAAD2, which is GPL-2.0-or-later, so the app as
- * a whole is distributed under the GPL (see the README).
+ * This file is MIT; the app as a whole is distributed under the GPL (see the
+ * README).
  *
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Brian King
@@ -313,6 +314,10 @@ int track_decode(amb_track *t, const int16_t **pcm, uint32_t *frames)
         if (made < 0)
             return made;
         *frames = (uint32_t)made;
+        /* decode_frame may have grown t->pcm (a stream whose frames grow,
+         * as HE-AAC's can once SBR is found): the pointer taken before it
+         * would be freed memory */
+        *pcm = t->pcm;
     }
     t->out_frames += *frames;
     if (t->rate)

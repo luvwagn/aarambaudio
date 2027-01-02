@@ -12,14 +12,23 @@ add_subdirectory(${AAR_SDK}/host-runner aar-host EXCLUDE_FROM_ALL)
 target_compile_options(aar-host PRIVATE -Wno-error)
 
 set(TOP ${CMAKE_CURRENT_SOURCE_DIR}/../..)
-file(GLOB FAAD_SRCS ${TOP}/third_party/faad2/libfaad/*.c)
+# libfaad3 from FAAC (the submodule), its decoder files only, as the
+# Makefile builds them.
+set(FAAC ${TOP}/third_party/faac)
+set(FAAD_SRCS)
+foreach(f decoder bits asc huffman syntax dequant stereo tns imdct coupling sbr ps sbr_dec_tables)
+  list(APPEND FAAD_SRCS ${FAAC}/libfaad/${f}.c)
+endforeach()
+foreach(f fft sfb_tables sbr_tables)
+  list(APPEND FAAD_SRCS ${FAAC}/common/${f}.c)
+endforeach()
+set(FAAD_DEFS COMMON_PREFIX=faad_ FAAD_DISABLE_USAC FAAD_DISABLE_UNIDRC FAAD_DISABLE_DAB)
 
-add_library(faad_amb STATIC ${FAAD_SRCS})
-target_include_directories(faad_amb PUBLIC ${TOP}/third_party/faad2/include
-                           PRIVATE ${TOP}/third_party/faad2/libfaad)
-target_compile_definitions(faad_amb PRIVATE HAVE_INTTYPES_H=1 HAVE_MEMCPY=1 HAVE_STRING_H=1
-  HAVE_STRINGS_H=1 HAVE_SYS_TYPES_H=1 HAVE_LRINTF=1 APPLY_DRC PACKAGE_VERSION="2.11.2")
-target_compile_options(faad_amb PRIVATE -w)
+add_library(faad_amb STATIC ${FAAD_SRCS} ${TOP}/src/faad3_neaac.c)
+set_source_files_properties(${FAAD_SRCS} PROPERTIES COMPILE_OPTIONS "-w;-std=gnu11")
+target_include_directories(faad_amb PUBLIC ${TOP}/src ${FAAC}/include
+                           PRIVATE ${FAAC}/common ${FAAC}/libfaad)
+target_compile_definitions(faad_amb PUBLIC ${FAAD_DEFS})
 target_link_libraries(faad_amb PUBLIC m)
 
 set(CORE ${TOP}/src/svc.c ${TOP}/src/half.c ${TOP}/src/aac.c ${TOP}/src/mp4.c ${TOP}/src/io.c)

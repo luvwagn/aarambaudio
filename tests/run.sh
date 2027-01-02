@@ -1,6 +1,7 @@
 #!/bin/sh
 # ambaudio host tests: make AAC files from a synthetic signal with FFmpeg,
-# decode them with the host build and compare with the stock faad decoder,
+# decode them with the host build (libfaad3) and compare with the stock faad
+# decoder (FAAD2),
 # then run the service protocol test (open, uneven reads, seek, end, close).
 #
 # Needs: ffmpeg (with its aac encoder), faad, python3, and `make host` done.
@@ -37,14 +38,28 @@ PAN="pan=5.1|FL=c0|FR=c1|FC=0.5*c0+0.5*c1|LFE=0.1*c0|BL=c0|BR=c1"
 
 run() { "$H/$1" --headless --root . -- "$@" 2>&1 | grep -v '^aar-host:' || true; }
 
-echo "== decoding against faad (must be bit-exact)"
-for f in lc44s.m4a lc44s_fast.m4a lc48s.aac lc22m.m4a mc51.m4a; do
-    b=${f%.*}
+[ -f lc22mnp.m4a ]    || $FF -i src44.wav -ac 1 -ar 22050 -c:a aac -aac_pns 0 -b:a 64k lc22mnp.m4a
+[ -f lc44npend.m4a ] || python3 "$TOP/tests/moovend.py" lc44np.m4a lc44npend.m4a
+
+# libfaad3 against FAAD2's faad: the same frames, within one step (rounding).
+# The first frame gives no samples, as FAAD2 in this app did: the faad program
+# gives it for ADTS, so ADTS is 1024 frames behind it (and the same length
+# but for those). With noise substitution (PNS) the noise is each decoder's
+# own, and so is the 5.1 downmix's level: there, the same length and
+# alignment, and at least 40 dB (PNS) or 8 dB (5.1) from FAAD2.
+cmp_faad() {
+    f=$1; b=${f%.*}
     faad -q -d -o "ref_$b.wav" "$f" >/dev/null 2>&1
     "$H/ambaudio" --headless --root . -- "$f" "out_$b.wav" --wav >/dev/null 2>&1
     printf '%-16s ' "$f"
-    if python3 "$TOP/tests/cmpwav.py" "out_$b.wav" "ref_$b.wav" 0; then :; else fail=1; fi
-done
+    case $f in *.aac) off=1024 ;; *) off=0 ;; esac
+    if python3 "$TOP/tests/cmpwav.py" "out_$b.wav" "ref_$b.wav" "$2" "${3:-0}" "$off"; then :; else fail=1; fi
+}
+echo "== decoding against faad (FAAD2): within 1 step without PNS"
+for f in lc44np.m4a lc44npend.m4a lc48np.aac lc22mnp.m4a; do cmp_faad "$f" 1; done
+echo "== with PNS, and 5.1: the same length and alignment, 40 dB (PNS), 8 dB (5.1's downmix)"
+for f in lc44s.m4a lc44s_fast.m4a lc48s.aac lc22m.m4a; do cmp_faad "$f" 1 40; done
+for f in mc51.m4a mc51np.m4a; do cmp_faad "$f" 1 8; done
 
 echo "== service protocol (open, uneven reads, seek to 9 s, end, close, quit)"
 for f in lc44np.m4a lc48np.aac mc51np.m4a lc22m.m4a; do
@@ -126,7 +141,6 @@ echo "== push mode (protocol 5): the file's bytes from the client, as a server's
 # start, ADTS (its seek counts frames from the start: asked for from 0), 5.1;
 # a slow network (the app waits, and the seek comes while it does); a seek
 # back; ADTS without a size
-[ -f lc44npend.m4a ] || python3 "$TOP/tests/moovend.py" lc44np.m4a lc44npend.m4a
 for c in "lc44npend.m4a push 9000" "lc44np.m4a push 9000" "lc48np.aac push 9000" "mc51np.m4a push 9000" \
          "lc44npend.m4a pushslow 9000" "mc51np.m4a push 500" "lc48np.aac pushnosize 9000"; do
     set -- $c
