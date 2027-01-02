@@ -313,6 +313,10 @@ int track_decode(amb_track *t, const int16_t **pcm, uint32_t *frames)
         if (made < 0)
             return made;
         *frames = (uint32_t)made;
+        /* decode_frame may have grown t->pcm (a stream whose frames grow,
+         * as HE-AAC's can once SBR is found): the pointer taken before it
+         * would be freed memory */
+        *pcm = t->pcm;
     }
     t->out_frames += *frames;
     if (t->rate)
